@@ -221,6 +221,12 @@ export const GENERATED_COMMAND_FLAGS = {
     "scope-node-ids",
     "if-revision",
     "as"
+  ],
+  "urls": [
+    "initiative",
+    "id",
+    "port",
+    "origin"
   ]
 } as const;
 
