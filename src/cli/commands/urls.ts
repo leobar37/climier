@@ -141,7 +141,7 @@ export default async function urlsCommand({ projectDir, statePath, projectConfig
   const configuredRemote = backendClient?.type === "remote" || projectConfig.backend?.type === "remote";
   const remote = configuredRemote || explicitOrigin !== undefined;
   const origin = explicitOrigin
-    ?? (configuredRemote ? remoteOrigin(projectConfig) : `http://${LOOPBACK_HOST}:${port}`);
+    ?? (configuredRemote ? remoteOrigin(projectConfig) : `http://${process.env.CLIMIER_UI_HOST?.trim() || LOOPBACK_HOST}:${port}`);
   const projectId = configuredRemote
     ? requiredText(projectConfig.project_id, "project_id")
     : projectIdForLocal(projectDir);
