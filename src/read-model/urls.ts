@@ -16,7 +16,7 @@ export interface UiUrl {
 
 export interface UiUrlNode {
   id: string;
-  kind: string;
+  kind?: string;
   subkind?: string;
 }
 
