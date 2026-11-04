@@ -19,14 +19,33 @@ jobs:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      - run: bun run lint:cut
       - run: bun scripts/type-budget.ts
       - run: bun run test
       - run: bun run surface:check
       - run: bun run smoke:pack
       - run: bun run pack:check
+      - name: Build UI for compile smoke
+        run: bun install --cwd ui --frozen-lockfile && bun run --cwd ui build
+      - name: Compile smoke (host target)
+        run: bun run build:binary && bun scripts/smoke-binary.ts dist/climier
+
+  public-docs:
+    name: public docs guardrail
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Scan public documentation
+        run: node docs/scripts/check-public-docs.mjs
+      - name: Verify guardrail fixtures
+        run: node docs/scripts/check-public-docs.fixtures.mjs
 
   binaries:
     name: binary (${{ matrix.name }})
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ${{ matrix.os }}
     strategy:
@@ -59,6 +78,9 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
+      - run: bun install --cwd ui --frozen-lockfile
+      - name: Build UI
+        run: bun run --cwd ui build
       - name: Build binaries
         run: bun run build:binary -- --target "${{ matrix.target }}" --output-dir dist
       - name: Smoke test CLI
@@ -66,8 +88,6 @@ jobs:
         run: |
           suffix="${{ matrix.extension }}"
           cli="dist/climier-${{ matrix.name }}$suffix"
-          server="dist/climier-server-${{ matrix.name }}$suffix"
-          test -f "$server"
           "$cli" --version
           project="$RUNNER_TEMP/climier-binary-smoke"
           plugin_home="$RUNNER_TEMP/climier-binary-plugin-home"
@@ -85,10 +105,11 @@ jobs:
           output=$(CLIMIER_HOME="$plugin_home" "$cli" --project "$project" --as binary-smoke binary-smoke probe --external)
           echo "$output"
           echo "$output" | grep -Eq '"loaded"[[:space:]]*:[[:space:]]*true'
+          bun scripts/smoke-binary.ts "$cli"
       - uses: actions/upload-artifact@v4
         with:
           name: climier-${{ matrix.name }}
-          path: dist/*
+          path: dist/climier-${{ matrix.name }}${{ matrix.extension }}
           if-no-files-found: error
           retention-days: 14
 
@@ -100,11 +121,36 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Publish GitHub release
+      - name: Include the installer
+        run: cp scripts/install.sh dist/install.sh
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Generate release manifest
+        run: bun scripts/manifest.ts --version "${GITHUB_REF_NAME#v}" --channel stable --dist dist --out dist/manifest.json
+      - name: Generate release checksums
+        working-directory: dist
+        run: sha256sum climier-linux-x64 climier-linux-arm64 climier-darwin-x64 climier-darwin-arm64 climier-windows-x64.exe > SHA256SUMS
+      - name: Build the release notes from the changelog
+        run: |
+          base="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          compare_args=()
+          if [ -n "$base" ]; then compare_args=(--compare-base "$base"); fi
+          bun scripts/release-notes.ts --version "${GITHUB_REF_NAME#v}" --out RELEASE_NOTES.md --repository "$GITHUB_REPOSITORY" "${compare_args[@]}"
+      - name: Create the GitHub release when missing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+      - name: Attach assets to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber

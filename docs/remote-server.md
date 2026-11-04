@@ -1,60 +1,201 @@
 # Operating a Climier remote server
 
-This runbook covers the Remote v1 single-host deployment. The server is the
-only source of truth for a linked remote project; the repository checkout
-contains only its project ID and the server origin. Node.js 20 or newer and no
-runtime packages beyond Node's standard library are required.
+This runbook documents one setup path for a Remote v1 server. The server is the
+source of truth for a linked project; a checkout stores only its project ID and
+server origin. The path uses the single packaged `climier` command and does not
+depend on deployment scripts outside the package.
 
-## Configure one private server
+## One setup path: generate, check, start, connect
 
-Keep the JSON configuration outside the checkout, readable only by the service
-account. It contains no password, bearer, project allowlist, or project data:
+Run `server init` on the host that will own the private configuration. It writes
+`server.json`, `server.env`, and, by default, a systemd unit. The configuration
+contains no password; `server.env` contains a freshly generated 32-byte
+base64url secret. All three files are written with mode `0600` and the data and
+state directories are created with mode `0700` unless path creation is
+explicitly deferred.
 
-```json
-{
-  "listen": { "host": "127.0.0.1", "port": 43127 },
-  "dataRoot": "/srv/climier/data",
-  "stateHome": "/srv/climier/state"
-}
-```
+`server init` is idempotent over matching artifacts: an existing `server.json`,
+env file, and unit that already match the requested options are left untouched,
+and a plain re-run never rotates an existing password. A new secret is generated
+only when the env file is absent or when `--rotate-password` is passed; an
+existing, structurally valid env file is adopted verbatim, including a value the
+operator chose by hand. `--force` recreates only the artifacts that conflict
+with the requested options and still adopts the existing password; it can only
+mint a new secret when the env file is structurally invalid and therefore has no
+value to adopt. Intended rotation is always `--rotate-password`.
 
-This example uses loopback, but `listen.host` is an operator choice: Climier
-accepts any non-empty host string and leaves binding and network exposure to the
-operating system and the operator. Set the password through the service manager
-or private environment file, never as a command argument and never in JSON:
+Start with a dry run when choosing paths. It reports the files and actions but
+writes neither artifacts nor directories:
 
 ```sh
-export CLIMIER_SERVER_PASSWORD='<high-entropy-password>'
-/path/to/climier-server /srv/climier/private/server.json
+climier server init --root /srv/climier \
+  --host localhost --port 43127 \
+  --data-root /srv/climier/data \
+  --state-home /srv/climier/state \
+  --dry-run
 ```
 
-The launcher prints one JSON health line. A missing password, malformed listener,
-legacy `credentials`/`projectIds` fields, or corrupt auth file fails before the
-listener accepts requests. An address rejected by the operating system fails at
-bind time. Keep `dataRoot`, `stateHome`, and the configuration directory owned
-by the service account.
+Generate the artifacts with the same options, omitting `--dry-run`:
 
-The API body limit defaults to 1,048,576 bytes. For large snapshot transfers,
-set `CLIMIER_SERVER_MAX_BODY_BYTES` in the private service environment to an
-integer from 1 through 33,554,432, sized to the expected DAG. The cap remains
-bounded; invalid values prevent the server from starting.
+```sh
+climier server init --root /srv/climier \
+  --host localhost --port 43127 \
+  --data-root /srv/climier/data \
+  --state-home /srv/climier/state
+```
 
-The first start creates `stateHome/remote-auth.json` with a password verifier
-and bearer hashes. On POSIX, the directory is `0700` and the auth file is
-`0600`; bearer tokens are never stored in clear text. A password change replaces
-the verifier and clears all sessions before the server listens again. Every
-client must log in again after rotation.
+The default `--unit systemd` creates
+`/srv/climier/climier-server.service`. `server init` never installs, enables,
+or starts it, and never installs `climier` itself: install the CLI on the host
+first. The generated unit resolves that installed executable
+without using an npm shim; standalone installs use the current binary and npm
+installs use their Bun runtime plus the packaged CLI entrypoint. Use
+`--service-user <user>` only when
+the service identity is an explicit operator choice. `init` reports the
+required ownership commands but does not run `chown`, `chmod`, `sudo`, or other
+privileged operations.
+
+The generated unit only supervises the process: `Type=simple`, `ExecStart`,
+`EnvironmentFile`, `Restart=on-failure`, and `User=`/`Group=` when
+`--service-user` is explicit. It does not harden the service and does not
+constrain where the root lives; hardening (`ProtectSystem`, `ProtectHome`,
+`ReadWritePaths`), the service identity, and the listener ordering
+(`After=`/`Wants=` for a private overlay such as `tailscaled.service`) are the
+operator's policy and belong in a systemd drop-in. Keep the two consistent:
+hardening that hides a path the service needs leaves it unable to read its own
+configuration or write state.
+
+```ini
+# /etc/systemd/system/climier-server.service.d/10-host.conf
+[Unit]
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+UMask=0077
+RestartSec=3
+TimeoutStopSec=30
+```
+
+Run `sudo systemctl daemon-reload` after editing a drop-in, then restart the
+unit. A unit created before the single-binary runtime still points at the
+retired launcher and must be regenerated so its `ExecStart` uses
+`climier server run`.
+
+Use `--unit none` when a container or a foreground process supplies its own
+process supervisor. This still generates `server.json` and `server.env`, but no
+unit file. Use `--allow-missing-paths` when generating the artifacts before
+`dataRoot` or `stateHome` is mounted or created by the runtime; it prevents
+`init` from creating those directories. The later preflight must still be able
+to resolve writable paths before the server starts.
+
+### Preflight before binding
+
+Run preflight after generating the files. It uses the same checks and does
+not start the server, acquire the service lock, or create the runtime
+directories. From the setup root, `climier server doctor` uses `server.json` and
+`server.env` by default. Otherwise pass `--config` and `--env-file` (and put the
+global project flag before the command):
+
+```sh
+climier --project /srv/climier server doctor
+# Optional: add --probe-bind; add --strict to make bind/UI warnings fail.
+```
+
+The env file is parsed as strict `KEY=VALUE` data; it is not executed as a
+shell script. The checks cover configuration shape and permissions, storage
+paths, the secret, the optional UI root, and the bounded body-size setting.
+`--probe-bind` is opt-in because it briefly opens the configured address;
+without `--strict`, port and missing-UI findings are warnings. Neither check
+proves that systemd is delivering the `EnvironmentFile`, and `doctor` does not
+detect drift between the generated unit and a unit already installed in
+systemd. Inspect the installed unit separately when changing it.
+
+### Start the service or run in the foreground
+
+For the generated systemd unit, apply any `pending` ownership commands from
+`server init`, then install the unit file using the path reported by `files.unit`
+and start it:
+
+```sh
+sudo install -m 600 /srv/climier/climier-server.service \
+  /etc/systemd/system/climier-server.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now climier-server.service
+```
+
+`climier upgrade` replaces the executable the unit runs, and a running server
+keeps the executable it started with: restart the service so it picks up the new
+binary. A standalone binary serves the UI bundled in that executable, so a
+restart also updates the served UI. An explicit `uiRoot` never follows a
+release: that directory keeps whatever build it holds until you replace it or
+stop configuring it, and `doctor` only checks that it contains `index.html`, so
+it does not report the drift. Drop the `uiRoot` key to serve the bundled build,
+or refresh the directory from the same release. If an upgrade reports that the
+required state schema differs from the installed release, follow only a
+release-specific, supported transition plan. `state migrate` explicitly
+imports a complete legacy schema-1 JSON file into SQLite, but it is not a
+general-purpose schema converter. Preserve backups and keep all writers on a
+compatible release until the plan is clear. For legacy or incomplete state
+without a supported transition, stop and contact the maintainer rather than
+resetting or editing the project files.
+
+For `--unit none`, a foreground launch must provide the generated secret to the
+process environment without putting it in argv or logs. The generated env file
+contains only simple assignments and is private:
+
+```sh
+set -a
+. /srv/climier/server.env
+set +a
+climier server run /srv/climier/server.json
+```
+
+`server run` binds, prints a single JSON line
+`{"ok":true,"host":"<host>","port":<port>}` on stdout, and stays in the
+foreground; `SIGINT` and `SIGTERM` close the listener. Treat that line, or the
+unit's journal, as the startup confirmation.
+
+Do not print, copy into command arguments, or commit the generated server secret.
+`--print-secret` is intentionally the sole exception for controlled recovery or
+handoff; it is unsafe and should not be used in routine setup. To rotate it,
+stop the service, run `climier server init --root /srv/climier --rotate-password`,
+run preflight again, and start the service. Rotation
+rewrites only the secret, invalidates existing sessions, and requires every
+client to log in again; it does not require `--force`.
+
+### Connect a client checkout
+
+After the service is reachable, configure a checkout. `link` and `login` are
+client-side operations; `login` reads the password interactively from a TTY.
+Read the secret through a protected administrative channel rather than putting
+it in shell history, environment variables, output, or logs:
+
+```sh
+climier link https://climier.example.test
+climier login --server https://climier.example.test
+climier init
+```
+
+`init` here provisions the server-side project. It does not upload an existing
+local DAG. Use the explicit transfer commands documented below when a complete
+snapshot transfer is required. `server init`, `server doctor`, and `server setup`
+are local host operations and remain available when the checkout is linked to a
+remote backend.
 
 ## Serving the web UI
 
-The server also serves the built Solid UI at the origin root (non-`/v1`
-`GET`/`HEAD`) with SPA fallback, immutable caching for `/assets/*`, and
-`no-cache` for `index.html`. `/v1/*` keeps its JSON contract and never returns
-`index.html`.
+The server serves the UI at the origin root (non-`/v1` `GET`/`HEAD`) with SPA
+fallback, immutable caching for `/assets/*`, and `no-cache` for `index.html`.
+`/v1/*` keeps its JSON contract and never returns `index.html`.
 
-The root defaults to `<package>/ui/dist`; set `uiRoot` to an absolute path in
-the server JSON to override it. If the build is missing, `/` answers `503` with
-a short hint and the API keeps working. Build the bundle before starting the
+A standalone binary includes the built UI and serves it without a separate
+source checkout or UI directory. npm distributions use their packaged UI, while
+source-link distributions use local `ui/dist` by default. The `uiRoot` setting is
+optional and should only be set to serve a custom UI build from an absolute path.
+If the selected UI build is unavailable, `/` answers `503` with a short hint while
+the API keeps working.
+When building a source-link distribution, create the bundle before starting the
 service:
 
 ```sh
@@ -63,61 +204,9 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-### Deploy the compiled server and UI
-
-The supported deployment procedure ships a compiled server binary and the
-static UI bundle; the host does not need Bun, Node.js, a checkout, or UI
-runtime dependencies. The old out-of-tree deployment patch is retired: the
-operator controls the listener address through `listen.host`, and the service
-runs the binary built from the repository revision being deployed.
-
-Prepare the host once with a private `server.json`, a systemd unit, and an
-absolute deployment root. The unit's `ExecStart` must point at the deployed
-binary and config, for example:
-
-```ini
-[Service]
-ExecStart=/srv/climier/climier-server /srv/climier/server.json
-```
-
-Set `uiRoot` in that config to the path where the script will install the UI.
-The script defaults to `/srv/climier/ui/dist` when the remote root is
-`/srv/climier`; it updates and validates this field before restarting:
-
-```json
-{
-  "listen": { "host": "100.64.0.10", "port": 43127 },
-  "dataRoot": "/srv/climier/data",
-  "stateHome": "/srv/climier/state",
-  "uiRoot": "/srv/climier/ui/dist"
-}
-```
-
-Copy `scripts/deploy-server.env.example` to the gitignored `.deploy.env` and
-set the SSH destination, Bun target, systemd unit, and origin. Supported
-binary targets include `linux-x64`, `linux-arm64`, `darwin-x64`,
-`darwin-arm64`, and `windows-x64`; the target must match the service host.
-Then run:
-
-```sh
-scripts/deploy-server.sh
-scripts/deploy-server.sh --check
-```
-
-A deployment runs `bun run build:binary --target "$CLIMIER_DEPLOY_TARGET"`,
-builds `ui/dist`, copies the binary and bundle over SSH, ensures the remote
-`server.json` has the explicit absolute `uiRoot`, restarts the unit, and
-checks the service health URL plus the hashed UI asset byte for byte. `--check`
-only reads local build artifacts and remote state; it reports drift without
-copying files, changing `server.json`, or restarting the service. If the
-origin is only reachable from the server, set `CLIMIER_DEPLOY_HEALTH_URL` and
-`CLIMIER_DEPLOY_URL` to URLs that the host can access. Do not run the real
-production deployment from an implementation task; use `bash -n`, `--help`,
-and `--check` with a test host or missing configuration for local validation.
-
 The SPA authenticates with the same `POST /v1/auth/login` password; it lists
 projects with `GET /v1/projects` and reads one project with
-`/v1/projects/:id/ui/snapshot`, `/ui/nodes/:nodeId`, `/ui/activity`, and the
+`/v1/projects/:id/ui/snapshot`, `/ui/nodes/:nodeId`, `/ui/activity`, and
 `/ui/events` SSE stream (revision notifications; the client revalidates the
 snapshot with `ETag`).
 
@@ -131,7 +220,7 @@ and proxy policy. For TLS on the same host, a trusted reverse proxy can forward
 to a loopback upstream:
 
 ```text
-client -- HTTPS --> trusted TLS proxy -- loopback HTTP --> climier-server
+client -- HTTPS --> trusted TLS proxy -- loopback HTTP --> climier server
 ```
 
 If remote clients connect directly over HTTP, the login password and bearer are
@@ -169,14 +258,23 @@ indexed by origin in the local profile. `logout` removes the local copy; it does
 not revoke the server hash.
 
 Linking an existing local checkout preserves its project ID but does not upload
-or merge its local DAG. Remote `init` provisions the server-side project; it is
-not a migration. Transfers are separate, explicit snapshot operations described
-below. Changing an origin requires `climier link <new-origin> --replace=true`;
+or merge its local DAG. Remote `init` provisions the server-side project; it does
+not copy a local DAG. Transfers are separate, explicit snapshot operations
+described below. Changing an origin requires `climier link <new-origin> --replace=true`;
 it keeps the project ID but does not copy data between servers.
 
+The project's display name is separate from its `project_id`. `link --name
+"<name>"` records it while linking, and `rename "<name>"` changes it later; both
+normalize whitespace and cap the name at 120 characters, and neither alters the
+ID, the DAG, or the stored data. On a linked checkout `rename` also updates the
+server catalog through `POST /v1/projects/:id/rename`, and every authenticated
+request carries the local name in `x-climier-project-name`, so a project
+provisioned before names existed adopts one on first contact without a separate
+command. The server catalogs the name; it never derives storage keys from it.
+
 If a checkout is cloned, preserve its `.climier.json` project ID and run
-`login` on the new machine. The canonical remote metadata contains only the
-backend type and complete URL. A checkout carrying a retired protocol marker
+`login` on the new machine. The canonical remote metadata contains the backend
+type, the complete URL, and an optional display `name`. A checkout carrying a retired protocol marker
 fails with `REMOTE_CONFIG_OUTDATED` before authentication or local state I/O;
 run `link <configured-origin>` to clean it, using `--replace=true` only when
 changing the URL.
@@ -246,21 +344,38 @@ or use force.
 Back up `stateHome`, `remote-auth.json`, and `dataRoot` together using a
 consistent filesystem or service-level snapshot. Protect the backup as both a
 secret and the original DAG data. Stop the server before restoring. Never use
-`init --force`, delete a project state, or restore a ledger without its matching
-state file as a recovery shortcut.
+`init --force` or delete a project database as a recovery shortcut.
 
-To rotate the password, stop the service, provide the new
-`CLIMIER_SERVER_PASSWORD`, and start it against the same `stateHome`. The
-server durably writes the new verifier and an empty session list before
-listening. Existing bearers fail closed; each client must run `login` again.
-If startup or persistence fails, do not report a successful rotation or reopen
-the proxy.
+### Relocating the root
+
+The configuration stores absolute paths, so relocating a server is one pass:
+
+1. stop the service and confirm that no writer is running;
+2. copy the state and data directories, configuration, environment file, and
+   executable the unit runs, preserving ownership and modes; copy an external UI
+   directory only when `uiRoot` points to it;
+3. rewrite `dataRoot`, `stateHome`, and `uiRoot` (if configured) in `server.json`,
+   keeping it a regular file with mode `0600`;
+4. install the unit from the new root and start the service;
+5. run `climier server doctor` and verify the served UI and one authenticated
+   read. Every project must report the revision it had before the move.
+
+Never copy `stateHome` while the service is running: the service lock, project
+databases, and metadata move together.
+
+To rotate the password, stop the service and run
+`climier server init --root /srv/climier --rotate-password`. Run the preflight,
+then start the service against the same `stateHome`. The generated secret stays
+in the private `server.env`; it is never printed by default. The server durably
+writes the new verifier and an empty session list before listening. Existing
+bearers fail closed; each client must run `login` again. If startup or
+persistence fails, do not report a successful rotation or reopen the proxy.
 
 If `remote-auth.json` is corrupt, stop the service and take a backup first.
 Move only that file aside, then restart with the intended password. The server
-creates fresh auth and leaves project DAGs, ledgers, and `dataRoot` untouched;
-all clients must log in again. Never delete `tasks.json`, the ledger, or the
-whole state directory for auth recovery.
+creates fresh auth and leaves project SQLite databases and `dataRoot` untouched;
+all clients must log in again. Never delete a project database or the whole
+state directory for auth recovery.
 
 The service lock at `stateHome/.server.lock` covers the entire process lifetime.
 A second process using the same `stateHome` fails with `SERVER_ALREADY_RUNNING`
@@ -269,74 +384,12 @@ verify that the recorded PID and service are gone, back up `stateHome`, remove
 only that lock, and restart. Never auto-delete a lock while another process may
 be active.
 
-## Live cutover from the retired wire
-
-Cutting a linked deployment over to Remote v1 is a manual, single-window
-operation; no runner or task performs it. It assumes one host serving the API
-under a service manager and one or more linked checkouts.
-
-Preflight, over an administrative channel rather than client metadata:
-
-- Inventory the process and listener that answer the origin; when a reverse
-  proxy is in front, confirm it has no upstream or alias for the retired
-  routes. Never infer the server from `.climier.json`.
-- Record the deployed server revision, the stable CLI revision, and whether the
-  server worktree carries local patches.
-- Stop every writer and record hashes of `tasks.json`, `revision-ledger.json`,
-  `stateHome/remote-auth.json`, and the catalog metadata.
-
-Window:
-
-1. Back up the server code path, the private config directory (`dataRoot`,
-   `stateHome`, `server.json`, and the service environment), and the exact
-   `.climier.json` of each active checkout.
-2. Stop the server and confirm the service lock is released.
-3. Deploy the v1 server, preserving any deployment-only patch, and leave it
-   stopped.
-4. Update the stable CLI to the same revision.
-5. Clean each checkout with `link <configured-url>`; `link` is metadata-only and
-   must reach its adapter without selecting a backend.
-6. Start the server and confirm the health line, a protocol header of `1` on
-   every response, `426` when that header is absent or different, and `404` for
-   the retired routes.
-7. Run `login` only if the origin or credentials changed, then only read-only
-   commands; re-read the step-0 hashes and require them to be unchanged.
-
-Rollback: stop the writers, restore the backed-up server code and private
-config, restore the exact `.climier.json` (a retired-wire CLI rejects metadata
-without `backend.protocol`), and compare the state hashes again. Never restore
-or migrate the DAG as part of the rollback, and never run `init`, `push`, or
-`pull` on the active project during the cutover. A deployment that listens on a
-private-network address is an operator choice; review its TLS, overlay,
-firewall, and proxy configuration and keep deployment configuration versioned
-rather than relying on an uncommitted worktree patch.
-
 ## Verification and failure boundaries
 
-Run the server operations E2E with an isolated Remote v1 server; it verifies
-two-client isolation, auth/no-fallback, remote provisioning, the offline
-transfer cycle, revision conflicts, both force directions, state/plugin/claim
-preservation, ledger continuity, and an ambiguous dropped transfer response:
-
-```sh
-timeout -k 10s 180s node --test test/server-operations-e2e.test.ts
-```
-
-Run the packed-artifact smoke with temporary homes; it installs the package,
-provisions a Remote v1 server, and executes push and pull without the retired
-`CLIMIER_TOKEN` or legacy route fallback:
-
-```sh
-timeout -k 10s 180s npm run smoke:pack
-```
-
-The full required checks are:
-
-```sh
-timeout -k 10s 300s npm test
-timeout -k 10s 180s npm run surface:check
-timeout -k 10s 180s git diff --check
-```
+Before accepting a deployment, rerun the preflight checks described above and
+confirm that the generated paths are writable by the service identity. For a
+linked client, verify `login`, a read-only command, and one authenticated
+write against a disposable project before serving production data.
 
 A failed request must not mutate a local sentinel or silently retry against
 local state. Check the structured `error.code`; common boundaries are

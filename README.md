@@ -37,6 +37,27 @@ At heart, `climier` is a small state machine around a project DAG:
 
 It is a CLI, JSON-first, stdlib-only, and meant to be scriptable.
 
+## Documentation
+
+The public documentation site lives in the standalone [`docs/`](docs/) subproject.
+Its content is organized by audience and task:
+
+- [Getting started](docs/content/docs/getting-started/) — install Climier and complete the first workflow.
+- [Concepts](docs/content/docs/concepts/) — tasks, gates, knowledge, initiatives, and state.
+- [Guides](docs/content/docs/guides/) — multi-agent work, migration, and troubleshooting.
+- [Reference](docs/content/docs/reference/) — the CLI, plugins, hosting, and web UI.
+
+The canonical Markdown references remain at [`docs/reference.md`](docs/reference.md),
+[`docs/PLUGINS.md`](docs/PLUGINS.md), and
+[`docs/remote-server.md`](docs/remote-server.md); their paths are part of the
+published package. To work on the site locally:
+
+```bash
+cd docs
+bun install --frozen-lockfile
+bun run dev
+```
+
 ## Good use cases
 
 ### 1. One agent, many sessions
@@ -61,30 +82,74 @@ Because repo metadata is separate from live mutable state, multiple worktrees or
 
 ## Install
 
-Requires Node 20+, or Bun 1.3+ as an alternative runtime.
+Two channels, same `climier` command: the npm package (requires Bun 1.4+) and a
+self-contained standalone binary (no runtime). Windows uses the binary only.
+
+Install from npm with Bun:
 
 ```bash
-npm install -g climier
+bun add --global climier
 climier --version
 ```
 
-Or run without a global install:
+Or install the standalone binary (Linux and macOS):
 
 ```bash
-npx climier --help
+curl -fsSL https://github.com/codefensory/climier/releases/latest/download/install.sh | sh
 ```
 
-From this repo during development:
+The installer verifies the release SHA-256 and writes to `~/.local/bin`
+(override with `CLIMIER_INSTALL_DIR`, pin with `CLIMIER_VERSION`). On Windows,
+download `climier-windows-x64.exe` from the
+[latest release](https://github.com/codefensory/climier/releases/latest).
+
+Run without installing, or from this repo during development:
 
 ```bash
-node bin/climier.ts --help
-```
-
-Bun remains available as an alternative by invoking it explicitly:
-
-```bash
+bunx climier --help
 bun bin/climier.ts --help
 ```
+
+Update an installed CLI (it detects the install channel):
+
+```bash
+climier upgrade --check
+climier upgrade
+```
+
+Full guide: [`docs/content/docs/getting-started/install.mdx`](docs/content/docs/getting-started/install.mdx).
+
+### Commit contract (contributors)
+
+Commits in this repository use the following subject format:
+
+```text
+<type>(<scope>)!?: <subject> [<node-id>]
+```
+
+`type` must be one of `feat`, `fix`, `docs`, `style`, `refactor`, `perf`,
+`test`, `build`, `ci`, `chore`, or `revert`. The scope and breaking-change
+marker (`!`) are optional; `[<node-id>]` is required and must identify a node
+in the project DAG. For example:
+
+```text
+feat(cli): add a task export command [T-re-upgrade-command]
+fix(install): abort on a mismatched sha256 without writing [T-re-installer]
+```
+
+Enable the versioned local hook explicitly in a checkout:
+
+```bash
+bun run setup:hooks
+```
+
+This sets `core.hooksPath` to `.githooks`; installing the package does not enable
+it automatically. The hook exempts `Merge ...`, `Revert "..."`,
+`fixup!`/`squash!`/`amend!`, and release subjects (`release: v...` and
+`chore(release): ...`). When a local exception is necessary, `git commit
+--no-verify` skips the hook, while `CLIMIER_COMMIT_NO_TASK=1` skips only DAG node
+lookup and still enforces the conventional format. The commit contract is
+enforced locally only: CI does not validate commit messages.
 
 ## Agent skill
 
@@ -92,7 +157,7 @@ A portable [agent skill](https://skills.sh) for operating the climier DAG lives
 in [`skills/climier/`](./skills/climier/). Install it for your coding agent with:
 
 ```bash
-npx skills add codefensory/climier
+bunx skills add codefensory/climier
 ```
 
 In Pi, install it from a git source with `pi install git:<repo-url>` or link it
@@ -149,7 +214,7 @@ bun run build
 
 The build writes `ui/dist/index.html` and hashed assets. `ui/dist` is included in the published package; generated `ui/node_modules`, `ui/dist`, Storybook output, and local harness output are ignored by git.
 
-See [`docs/climier-ui.md`](docs/climier-ui.md) for the UI model, local server, and hosted API contract.
+See the [web UI guide](docs/content/docs/reference/web-ui.mdx) for the UI model, local server, and hosted API contract.
 
 ## Core concepts
 
@@ -205,11 +270,16 @@ for explicit administrative changes to the DAG.
 New projects use two locations:
 
 - `<project>/.climier.json` — stable project metadata kept in the repo
-- `~/.climier/projects/<project-id>/tasks.json` — live mutable state
+- `$CLIMIER_HOME/projects/<project-id>/state.sqlite` — canonical live state
 
-You can override `~/.climier` with `$CLIMIER_HOME`.
+You can override `~/.climier` with `$CLIMIER_HOME`. Runtime reads and writes use
+SQLite; JSON schema-1 files are supported only by the explicit `state migrate`
+and `state export` workflows, plus snapshot restore.
 
-Why the split? It lets multiple worktrees, sessions, or agents share one lock and one live state file without committing operational noise to git.
+Why the split? Multiple worktrees, sessions, and agents share one SQLite
+database without committing operational state to git. SQLite serializes
+writers with `BEGIN IMMEDIATE` and `busy_timeout`, and commits state, revision,
+and audit log together.
 
 ## Output contract: JSON-only
 
@@ -233,13 +303,52 @@ no `--json` flag. JSON is the default.
 
 ## Command reference
 
-`init` creates a canonical schema-1 state with `{ initiatives, nodes, edges, log }` plus the revision-ledger fields. Import existing projects first with `climier migrate --all --dry-run` and then `climier migrate --all`, while every writer is stopped; see [`docs/remote-server.md`](docs/remote-server.md) for the storage backup and recovery procedure. `init --force` is only a deliberate reset of a project, never an import mechanism. The creation flow uses `add-task`, `add-gate`, and `add-knowledge`; `add-node` and `add-edge` are low-level escape hatches.
+`init` creates canonical schema-1 state in SQLite with `{ initiatives, nodes, edges, log }` and a project revision. Runtime reads and writes use SQLite; `state migrate --as <agent> --yes` explicitly imports a complete legacy schema-1 JSON file and preserves a verified backup, while `state export` emits schema-1 JSON. If state is older or incomplete, preserve the project files and restore a verified canonical backup or contact the maintainer; never use `init --force` to convert or recover existing data. The creation flow uses `add-task`, `add-gate`, and `add-knowledge`; `add-node` and `add-edge` are low-level escape hatches.
 
 Full reference: `docs/reference.md`.
 
 ### Remote v1
 
-A remote checkout uses `backend: { type: "remote", url }` and the Remote v1 HTTP contract (`/v1` with `X-Climier-Protocol-Version: 1`). Run `climier link <origin>`, `climier login`, then `climier init` to provision its server-side project. Login reads the password from a TTY and stores the bearer in the local credential profile by origin. Linking does not upload an existing local DAG; use the explicit experimental `push`/`pull` commands for complete manual transfers. The server requires `CLIMIER_SERVER_PASSWORD`; the operator chooses the listener address, transport, and any TLS or private-network exposure. HTTP origins are accepted, but `login`, `link`, and remote `init` warn when credentials travel without transport encryption; pass `--no-warnings` to suppress those non-blocking warnings. HTTPS remains recommended, and normal requests never fall back to local state. See [`docs/remote-server.md`](docs/remote-server.md) for transfer workflows, rotation, backups, stale-lock recovery, and auth-file recovery.
+Set up a host through one path: generate private server artifacts, preflight them,
+start the service (or run it in the foreground), then connect a checkout:
+
+```sh
+climier server init --root /srv/climier
+climier --project /srv/climier server doctor
+# Start the generated unit, or use --unit none and run the foreground command:
+climier server run /srv/climier/server.json
+climier link https://climier.example.test
+climier login --server https://climier.example.test
+climier init
+```
+
+`server init` generates `server.json`, the private `server.env` secret, and a
+systemd unit by default; it does not install or start the unit. Use
+`--unit none` for a container or foreground supervisor and
+`--allow-missing-paths` when storage paths will be provided later. Secrets are
+never printed unless the unsafe `--print-secret` flag is explicit. A plain
+re-run adopts an existing env and preserves its password; only
+`--rotate-password` rotates it. `climier server run` prints
+`{"ok":true,"host":...,"port":...}` after binding and then serves in the
+foreground. The generated unit only supervises the process; hardening, the
+service identity, and the listener ordering are the operator's policy, applied
+with a systemd drop-in. Rotate with
+`climier server init --root /srv/climier --rotate-password`, then preflight and
+restart; clients must log in again. `server doctor` performs the pre-bind
+checks but cannot detect drift in a unit already installed in systemd. Login
+reads the password from a TTY and stores only the
+bearer in the local credential profile by origin.
+
+Linking does not upload an existing local DAG; use the explicit experimental
+`push`/`pull` commands for complete manual transfers. The server requires
+`CLIMIER_SERVER_PASSWORD`; the operator chooses the listener address, transport,
+and any TLS or private-network exposure. HTTP origins are accepted, but `login`,
+`link`, and remote `init` warn when credentials travel without transport
+encryption; pass `--no-warnings` to suppress those non-blocking warnings. HTTPS
+remains recommended, and normal requests never fall back to local state. See
+[`docs/remote-server.md`](docs/remote-server.md) for the complete setup path,
+transfer workflows, rotation, backups, service-lock recovery, and auth-file
+recovery.
 
 ### Manual offline transfers
 
@@ -274,7 +383,7 @@ Canonical `BLOCKS` direction is `{ from: blocker, to: blocked, type: "BLOCKS" }`
 
 | Command | Purpose |
 |---|---|
-| `status [--initiative X] [--kind task\|gate\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | Full project view: summary, alerts, in-progress work, ready tasks, backlog, blocked tasks, open gates, knowledge counts, stale claims. `in_progress` is global by default (every in_progress task is listed and counted regardless of caller); use `--claimed-by <agent>` to narrow to one agent's claims. `--as` is an identity tag for `context` and is intentionally not a filter for `status`. |
+| `status [--initiative X] [--kind resolvable\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | Full project view: summary, alerts, in-progress work, ready tasks, backlog, blocked tasks, open gates, knowledge counts, stale claims. `in_progress` is global by default (every in_progress task is listed and counted regardless of caller); use `--claimed-by <agent>` to narrow to one agent's claims. `--as` is an identity tag for `context` and is intentionally not a filter for `status`. |
 | `context <id>` | Agent-first view of a node: spec, blockers, informing edges, scoped knowledge, allowed actions. |
 | `search "<query>" [--all]` | Case-insensitive substring search over active knowledge; `--all` includes deprecated knowledge. |
 | `history <id> [--limit N]` | Log entries that reference a node. |
@@ -283,7 +392,7 @@ Canonical `BLOCKS` direction is `{ from: blocker, to: blocked, type: "BLOCKS" }`
 | `log [--limit N] [--action X] [--agent X] [--node X]` | Audit log. |
 | `snapshots` | List recoverable snapshots captured under `<state-dir>/snapshots/`, newest first. Each entry carries `id`, `created_at`, `reason` (`force-init`, `corrupt-recovery`, `pre-restore`), `bytes`, and `sha256`. Only complete pairs (raw + metadata) appear; orphans are excluded. |
 | `urls [--initiative X] [--id NODE] [--port N] [--origin URL]` | Print deep links to the web UI; local links are marked `local_only` and work while `climier ui` runs on this machine. |
-| `ui [--port N] [--open=true\|false]` | Start the local read-only web UI (board, node context, activity) and open it in the browser. **Experimental**: it is a local subproject with separate dependencies and is excluded from the published tarball. If it is not installed, the command returns an actionable error. |
+| `ui [--port N] [--open=true\|false]` | Start the local read-only web UI (board, node context, activity) and open it in the browser. Projects are labeled by their `rename` name or, when launched from a workspace root, by the checkout directory found below it. **Experimental**: it is a local subproject with separate dependencies and is excluded from the published tarball. If it is not installed, the command returns an actionable error. |
 
 ### Task lifecycle
 
@@ -293,8 +402,8 @@ Use the lifecycle commands to record ownership and review state:
 2. `submit <id> --note "..." --as <agent>` records the handoff for review.
 3. `accept <id> --as <agent>` marks submitted work done; `reject <id> --reason "..." --as <agent>` returns it to open.
 
-Claims are serialized under the project lock. `release`, `reopen`, and
-`cancel` are available for explicit administration.
+Claims are serialized by the SQLite mutation transaction. `release`, `reopen`,
+and `cancel` are available for explicit administration.
 
 ### Mutating
 
@@ -306,20 +415,22 @@ Claims are serialized under the project lock. `release`, `reopen`, and
 | `accept <id> --as <agent>` | Accept submitted work and transition it to `done`. |
 | `reject <id> --reason "..." --as <agent>` | Return submitted work to `open` with a reason. |
 | `release <id> --as <agent>` | Explicit administrative claim release. |
-| `resolve <id> --choice "<text>" --rationale "<text>" --as <agent>` | Resolve an open gate. |
+| `resolve <id> [--choice "<text>"] [--rationale "<text>"] --as <agent>` | Resolve an open gate. Both flags are required for a `resolution_mode` of `choice` (the default) and rejected for any other mode, which resolves without a recorded decision. |
 | `reopen <id> --reason "<text>" --as <agent>` | Roll a `done` task back to `open` for correction, subject to policy. |
 | `restore <snapshot-id> --as <agent>` | Replace the live state with a validated schema-1 snapshot under the recovery path and a pre-restore snapshot. A policy plugin may restrict the actor; invalid or incomplete snapshots fail without mutating state. |
+| `state compact [--keep N] --as <agent>` | Keep the newest 1000 prior entries by default (or `N` when supplied); older events become per-node summaries with action/actor counts and first/last timestamps. The compact operation is itself logged atomically. |
+| `state migrate --as <agent> --yes` | Explicitly import a legacy canonical schema-1 JSON state into SQLite, keeping a verified `tasks.json.sqlite-backup`. Local-only; refuses to overwrite a database that already holds different state. |
 | `cancel <id> --reason "<text>" --as <agent>` | Terminate a task without resolving from `open`, `in_progress` or `submitted`. |
 | `batch --file <json> --as <agent>` / `batch --stdin --as <agent>` | Execute several operations atomically. |
-| `link <origin> [--replace=true]` | Select a Remote v1 origin while preserving the checkout project ID; does not copy a DAG. |
+| `link <origin> [--replace=true] [--name "<name>"]` | Select a Remote v1 origin while preserving the checkout project ID; does not copy a DAG. `--name` also sets the project's display name. |
+| `rename "<name>"` | Set the project's display name — the label the UI shows instead of the opaque `project_id`. Defaults to the checkout directory name; syncs to a linked server. |
 | `login [--server <origin>]` / `logout [--server <origin>]` | Authenticate through a TTY and manage the local bearer profile; the token is never printed. |
 | `push --as <agent>` / `pull --as <agent>` | **EXPERIMENTAL / UNSAFE** complete manual DAG transfers. `--force` replaces the entire destination; back up first. |
-| `migrate [--all] [--dry-run]` | Inspect or import pre-cut projects while all writers are stopped. |
 | `deprecate-knowledge <id> --reason "<text>" --as <agent>` | Soft-delete a knowledge node (`status="deprecated"`). |
 | `update <id> ... --as <agent>` | Edit node fields such as title, body, definition, acceptance, domain, backlog, tags, or refs. |
 | `add-note <id> "<text>" --as <agent>` | Append a note thread entry to any node. |
 
-Claims are serialized under the project lock, so two actors racing to take the same task cannot both win.
+Claims are serialized by SQLite, so two actors racing to take the same task cannot both win.
 
 ### Add to the DAG
 
@@ -332,17 +443,17 @@ Claims are serialized under the project lock, so two actors racing to take the s
 | `add-node <id> --kind resolvable\|knowledge --title "..." [--subkind task\|gate] [--blocked-by A,B] [--derived-from A,B] [--refs a,b] [--meta '{...}']` | Low-level node creation (prefer `add-task` / `add-gate` / `add-knowledge`). |
 | `add-edge <from> <to> --type BLOCKS\|SUPERSEDES\|DERIVED_FROM` | Low-level edge creation. |
 | `remove-edge <from> <to> --type BLOCKS\|SUPERSEDES\|DERIVED_FROM` | Idempotently remove one exact edge. |
-| `state` | Read the deterministic current core projection. |
+| `state` / `state export` | Read the deterministic current core projection; `export` prints the complete canonical schema-1 state, including log checkpoints. |
 
 ## Operational guarantees
 
 ### Claims are atomic
 
-Mutating commands run under a file lock. Two sessions or agents racing to claim the same task cannot both win.
+Mutating commands run in SQLite `BEGIN IMMEDIATE` transactions with `busy_timeout`. Two sessions or agents racing to claim the same task cannot both win.
 
 ### Logging is part of the mutation
 
-The state change and the audit-log entry happen under the same lock. That keeps the log truthful under concurrent use.
+The state change, project revision, and audit-log entry commit in the same SQLite transaction. That keeps the log truthful under concurrent use.
 
 ### Cycles and unknown dependencies do not crash the DAG
 
@@ -388,18 +499,13 @@ climier take T-cutover-1 --as implementer
 
 That is by design. The spec is frozen while a task is actively owned, awaiting validation, or after it becomes the audit-of-record. Use `add-note` or `release` for administration; create a separate correction task for additional work after acceptance.
 
-### Stale lock file
+### A mutation encounters SQLite contention
 
-`climier` does **not** auto-clear stale lock files. That is deliberate: age-based lock stealing can let two writers enter at once if a legitimate operation runs long.
-
-If a process died and left `.lock` behind, inspect the active state directory and remove the stale file manually before retrying.
-
-The lock lives next to the live state file:
-
-```bash
-$CLIMIER_HOME/projects/<project-id>/.lock
-# default CLIMIER_HOME is ~/.climier
-```
+Project writes are serialized by SQLite. If a mutation fails while another
+writer is active, let that writer finish and retry. Preserve `state.sqlite` and do not delete database files as a
+recovery shortcut. A process crash is handled by SQLite transaction recovery;
+if state remains unreadable, preserve the database and backups and contact the
+maintainer.
 
 ### Boolean flag caveat
 
@@ -415,29 +521,32 @@ climier --project . init --force=true
 
 ## Release checklist
 
-The v1.0.0 release is the first clean publication. The owner performs the
-external tag and publish; the implementation chain leaves the repository ready
-for those actions:
+The release owner cuts from a clean `main` with the local script; CI does not
+publish to npm. `npm publish` needs an interactive 2FA session (`npm login`),
+which a repository token cannot replace:
 
-1. install or link the release binary and stop all writers, the UI, and the
-   remote server;
-2. review `climier migrate --all --dry-run`, then run `climier migrate --all`;
-3. verify every project with `climier --project <checkout> status` and one
-   authorized operation;
-4. run `npm test`, `npm run surface:check`, `npm run lint:cut`,
-   `npm run pack:check`, and `npm run smoke:pack`;
-5. inspect `npm pack --dry-run` and confirm the CHANGELOG has one dated
-   `[1.0.0]` section and an empty `[Unreleased]` section;
-6. push the release commit and wait for CI on that exact commit: the matrix
-   runs the test suite, the retired-surface check, the packed smoke, and the
-   pack check on Node 20 and 24. A local green run does not substitute for it;
-7. create tag `v1.0.0` on the commit CI verified and run `npm publish` only
-   after the checks and the import rehearsal pass. `npm publish` needs an
-   authenticated registry session; the tag and the publish are the release
-   owner's actions.
+1. verify the release's declared state schema against the installed release
+   and its notes. If the schema changes, do not upgrade until that release has
+   an explicit, supported state-transition plan; preserve backups and keep all
+   writers on the compatible binary until then;
+2. bump `package.json.version` and add the matching dated `CHANGELOG.md`
+   section, then commit and push to `main`;
+3. run `bun run release --dry-run` on that commit. It validates the checkout
+   and runs the full gate: `build:ui`, `typecheck`, `test`, `surface:check`,
+   `lint:cut`, `pack:check`, and `smoke:pack`;
+4. run `bun run release`. It creates or reuses the `v<version>` tag, publishes
+   to npm with the `latest` (or `next`) dist-tag, and verifies
+   `npm view climier@<version>`. npm prompts for the one-time code;
+5. watch CI on the pushed tag: the matrix builds the five binaries plus
+   `manifest.json` and `SHA256SUMS`, creates the GitHub Release if it is
+   missing — its body is the version's `CHANGELOG.md` section plus the compare
+   link — and attaches the assets. Confirm with `gh release view v<version>`;
+6. when `v<version>` already exists at another commit (the `v1.0.0` bootstrap
+   published from the frozen tag), the script runs the gate and publishes
+   inside a worktree checked out at that tag, so the tarball matches the
+   Release.
 
-The complete server shutdown, import, stale-lock recovery, and rollback
-procedure is in [`docs/remote-server.md`](docs/remote-server.md).
+The v1 cutover and backup procedure is recorded in [`docs/remote-server.md`](docs/remote-server.md); it is historical guidance for an already completed import window, not a current CLI operation.
 
 ## License
 

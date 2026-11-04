@@ -1,16 +1,16 @@
 # climier — Agent Notes
 
-You are working on **climier**, a task DAG CLI for coordinating work across agents, sessions, or humans. Each repo gets stable metadata in `.climier.json`; the live JSON state for that project lives under `~/.climier/projects/<project-id>/tasks.json` (or `$CLIMIER_HOME/projects/<project-id>/tasks.json`).
+You are working on **climier**, a task DAG CLI for coordinating work across agents, sessions, or humans. Each repo gets stable metadata in `.climier.json`; canonical runtime state lives in `~/.climier/projects/<project-id>/state.sqlite` (or `$CLIMIER_HOME/projects/<project-id>/state.sqlite`). Schema-1 JSON is used only by explicit migration, export, and restore workflows.
 
 This file tells you how the code is organized, the rules you must follow, and the non-obvious decisions baked into the design. Read it before touching anything.
 
 ## What this repo is
 
-- A Node CLI. No runtime dependencies, stdlib only.
+- A Bun CLI (`engines.bun >= 1.4`, `#!/usr/bin/env bun`). No runtime dependencies; Node stdlib only.
 - ESM modules (`"type": "module"` in `package.json`).
-- Tests run with `node --test` (stdlib).
+- Tests use `node:test`; `npm test` runs them through the sharded Bun runner.
 - Entry point: `bin/climier.ts`. Library code: `src/`. Tests: `test/`.
-- The CLI resolves a project root (CWD by default, `--project <dir>` to override), reads `<project>/.climier.json`, and then operates on the matching live state file under `~/.climier/projects/<project-id>/tasks.json`.
+- The CLI resolves a project root (CWD by default, `--project <dir>` to override), reads `<project>/.climier.json`, and then operates on the matching SQLite database under `~/.climier/projects/<project-id>/state.sqlite`.
 
 ## Architecture
 
@@ -28,8 +28,9 @@ directly, and every mutation enters through the `kernel/mutate.ts` facade
 (`plugins/` and `server/` included). Both shapes are approved: ADR-013 §5 lets
 the plugin host consume kernel, providers and read-model, ADR-032 keeps server
 transfers on the kernel port, and the enforcement table in
-`test/architecture/import-boundaries.test.ts` declares those five edges as
-normative allowed roots. `read-model/` is a pure transversal module. `kernel/`,
+`test/architecture/import-boundaries.test.ts` declares those six edges as
+normative allowed roots. `read-model/` is a pure transversal module; server's
+sixth edge reuses the pure distribution classifier from `upgrade/`. `kernel/`,
 `providers/`, and `read-model/` must not import adapters (`cli/`, `plugins/`, or
 `server`). `providers/` and `read-model/` must not import `storage/`. The kernel
 must not know about application or adapters.
@@ -37,34 +38,40 @@ must not know about application or adapters.
 ### Source layout
 
 ```
-bin/climier.ts                       # Thin executable wrapper around cli/dispatch.mjs
+bin/climier.ts                       # Thin executable wrapper around cli/dispatch.ts
+docs/                                 # Standalone public documentation site and canonical references
+  package.json, bun.lock              # Site-only dependencies and reproducible lockfile
+  content/docs/                       # Public site pages grouped by getting-started, concepts, guides, and reference
+  reference.md, PLUGINS.md, remote-server.md # Canonical published Markdown paths
+  scripts/                            # Canonical sync and public-surface checks
 src/
+  operation-source.ts                  # Composition root: joins application/ with plugins/policy.ts
   application/operations/              # Registry, built-in catalog, and shared operation composition
-    index.mjs                          # Public Application Operations boundary
-    execute.mjs                        # Lookup, request construction, policy selection, one kernel call
-    registry.mjs                       # Immutable process-local operation/provider index
-    builtins.mjs                       # Canonical task/gate/knowledge/core operation catalog
+    index.ts                           # Public Application Operations boundary
+    execute.ts                         # Lookup, request construction, policy selection, one kernel call
+    registry.ts                        # Immutable process-local operation/provider index
+    builtins.ts                        # Canonical task/gate/knowledge/core operation catalog
   kernel/                              # Transaction, graph, mutation frontier, and state operations
-    mutate.mjs                         # Stable mutate facade; owns lock/re-entrancy boundary
-    transaction.mjs                    # In-memory draft transaction
-    graph.mjs, edges.mjs               # DAG traversal and edge semantics
-    state-operations.mjs               # Typed project/plugin state operations
+    mutate.ts                          # Stable mutate facade; owns the SQLite transaction boundary
+    transaction.ts                     # In-memory draft transaction
+    graph.ts, edges.ts                 # DAG traversal and edge semantics
+    state-operations.ts                # Typed project/plugin state operations
     mutation/                          # Validation, preconditions, diffs, revisions, log entry, apply
   providers/                           # Pure task, gate, knowledge, and core domain operations
     task/, gate/, knowledge/, core/     # prepare/apply providers and read semantics
     plugin-data/                       # Typed plugin-scoped state providers
   read-model/                          # Pure status, blocking, knowledge, and informing projections
-  storage/                             # Project metadata, canonical state, ledger, locks, snapshots, and logs
-    paths.mjs, state.mjs                # Project resolution and schema-1 state guards/read helpers
-    lock.mjs, log.mjs                   # Locking and log primitives
-    ledger/                              # Revision fence, migration, recovery, and atomic commits
+  storage/                             # Project metadata, canonical SQLite state, snapshots, and logs
+    paths.ts, state.ts                 # Project resolution and schema-1 state guards/read helpers
+    sqlite/                            # SQLite schema, transactions, and explicit migration
   server/                              # Authenticated remote HTTP runtime and typed API projections
   plugins/                             # Plugin host, discovery, policy, and compatibility adapters
   cli/
-    actor.mjs                          # CLI actor resolution from flags/environment
-    dispatch.mjs                       # argv parsing, command/plugin routing, output/error handling
-    commands/                           # One CLI adapter per command; parses flags and maps envelopes
+    actor.ts                           # CLI actor resolution from flags/environment
+    dispatch.ts                        # argv parsing, command/plugin routing, output/error handling
+    commands/                          # One CLI adapter per command; parses flags and maps envelopes
   contracts/                           # Error contracts and compatibility-only public facades
+  upgrade/                             # Distribution detection and in-place upgrade and install
  test/
   helpers.ts                          # createTempProject, rmTempProject, runCli/runCliSpawn, importFresh
   *.test.ts                             # Tests, one per module/feature
@@ -72,6 +79,7 @@ src/
 
 Boundary rules:
 
+- `docs/` is a public documentation subproject. Keep the three canonical Markdown files at their existing paths, and put new site content under `docs/content/docs/`. The root package remains CLI-only; site dependencies stay in `docs/`.
 - `cli/commands/` owns argv validation, actor resolution, adapter-specific
   defaults, and the public JSON envelope. It does not own state, locks, logs,
   revisions, or domain rules.
@@ -82,9 +90,10 @@ Boundary rules:
 - `providers/` expose typed `{ prepare, apply }` operations. They validate and
   apply domain behavior against a transaction draft but do not import adapters,
   storage, locks, logs, or the registry.
-- `kernel/mutation/` owns the single locked mutation pipeline: fresh snapshot,
+- `kernel/mutation/` owns the mutation pipeline: fresh snapshot,
   preconditions/policy, provider plan, draft validation, diff/revisions, and
-  atomic state-plus-log commit. `kernel/mutate.ts` remains the stable facade.
+  atomic state-plus-log commit inside a SQLite transaction. `kernel/mutate.ts`
+  remains the stable facade.
 - `read-model/` composes graph and provider semantics into read-only views; it
   has no argv, filesystem, mutation, or logging concerns.
 - `plugins/` is the host/adapter boundary. Plugin core actions consume the
@@ -95,18 +104,16 @@ Boundary rules:
 
 When adding behavior, keep normalization in the adapter, reusable semantics in
 providers, orchestration in Application Operations, and transaction/persistence
-in the kernel. Do not recreate a second registry, lock path, or mutation
-frontier in a command or plugin.
+in the kernel. Do not recreate a second registry, transaction boundary, or
+mutation frontier in a command or plugin.
 
 ### The state shape
 
-The repository uses one canonical schema-1 state plus its revision fence and
-ledger:
+The repository stores one canonical schema-1 state in SQLite:
 
 ```js
 {
   version: 1,
-  fence_generation: 1,
   revision: 0,
   initiatives: { "auth-migration": { desc, created_at } },
   nodes: { "T-auth-1": { id, kind, subkind, title, status, ... } },
@@ -115,12 +122,28 @@ ledger:
 }
 ```
 
-Every writer also maintains `revision-ledger.json` beside the state. The ledger,
-lock, state, and log are committed atomically. Projects written before this
-cut must go through `climier migrate --all --dry-run` and `climier migrate
---all` with every writer stopped; the import and rollback order is in
-`docs/remote-server.md`. `init --force` is a deliberate reset only, never a
-migration path.
+State rows, log entries, and the project revision are committed atomically by
+SQLite. JSON is used only by the explicit `state migrate`, `state export`, and
+`restore` workflows; runtime reads and writes use SQLite. Current releases
+accept only canonical schema-1 state; if older or incomplete files are found,
+preserve the project files and restore a verified canonical backup or contact
+the maintainer.
+`init --force` is a deliberate reset only.
+
+The canonical state schema is separate from the internal SQLite layout
+(`PRAGMA user_version`). The layout upgrades in place, atomically, when a command
+opens a database written by an older build; that upgrade is one-way, and an older
+release that opens a newer database fails with `unsupported SQLite schema
+version` instead of downgrading it. The explicit-migration rule below is about the
+canonical schema, not the layout.
+
+The project's human-facing **display name** is separate from the opaque
+`project_id`. It lives in the checkout's `.climier.json` (`name`, written by
+`rename`/`link --name`), is mirrored to `~/.climier/projects/<id>/project.json`
+so id-keyed readers (the local UI) can resolve it, and is synced to a linked
+server's catalog through `POST /v1/projects/:id/rename` and the
+`x-climier-project-name` request header. Without an explicit name the checkout
+directory name is used.
 
 `status: "ready"` and `"blocked"` are **derived** from the DAG. They are NOT persisted. Persisted statuses on tasks are `open` (default), `in_progress`, `submitted`, `done`, `canceled`. `submitted` is waiting for validation and never satisfies `BLOCKS`; only `done` and `archived` do. `done` means implementation accepted. Gates additionally use `resolved` / `superseded`. Knowledge uses `active` / `deprecated`.
 
@@ -132,8 +155,8 @@ Canonical `BLOCKS` direction is `{ from: blocker, to: blocked, type: "BLOCKS" }`
 
 ### The two non-obvious invariants
 
-1. **Atomicity: every mutating operation enters through `kernel/mutate.ts` and its `withLock` → atomic state write pipeline.** Two agents in parallel can't corrupt the file. The `withLock` lock file lives next to the active state file (`~/.climier/projects/<project-id>/.lock`), is created with `fs.openSync(..., 'wx')` (fails on EEXIST), and is re-acquired in a spin loop with a 10s default timeout. Stale lock files (process died) are NOT auto-cleared — that is documented as the known ceiling of the file-lock strategy.
-2. **Logging is part of the mutation.** The kernel mutation coordinator builds the log entry and commits the state plus log atomically in one locked write. Do not split state and log persistence across locks or reimplement either concern in an adapter/provider.
+1. **Atomicity: every state mutation enters through `kernel/mutate.ts` and runs in a SQLite `BEGIN IMMEDIATE` transaction with `busy_timeout`.** SQLite serializes concurrent writers, and state changes, log entries, and the project revision commit together. The project mutation path has no file lock or generation fence.
+2. **Logging is part of the mutation.** The kernel mutation coordinator builds the log entry and commits the state plus log atomically in the same SQLite transaction. Do not split state and log persistence across transactions or reimplement either concern in an adapter/provider.
 
 ### Derived state and the DAG
 
@@ -151,8 +174,8 @@ Cycles in the DAG must not crash. The derivation keeps cycle members blocked. Un
 
 | Command | File | Mutates? | Needs `--as`? |
 |---|---|---|---|
-| `init [--force]` | `cli/commands/init.ts` | yes (creates/overwrites state) | no |
-| `status [--initiative X] [--kind task\|gate\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | `cli/commands/status.ts` | no | no |
+| `init [--force]` | `cli/commands/init.ts` | yes (creates/overwrites state) | required with `--force` only |
+| `status [--initiative X] [--kind resolvable\|knowledge] [--status X] [--domain X] [--claimed-by X] [--stale-ms N] [--limit N] [--all]` | `cli/commands/status.ts` | no | no |
 | `context <id>` | `cli/commands/context.ts` | no | no |
 | `search "<query>" [--all]` | `cli/commands/search.ts` | no | no |
 | `history <id> [--limit N]` | `cli/commands/history.ts` | no | no |
@@ -178,17 +201,19 @@ Cycles in the DAG must not crash. The derivation keeps cycle members blocked. Un
 | `add-edge <from> <to> --type BLOCKS\|SUPERSEDES\|DERIVED_FROM` | `cli/commands/add-edge.ts` | yes | required |
 | `remove-edge <from> <to> --type BLOCKS\|SUPERSEDES\|DERIVED_FROM` | `cli/commands/remove-edge.ts` | yes | required |
 | `snapshots` | `cli/commands/snapshots.ts` | no (read-only) | no |
-| `state` | `cli/commands/state.ts` | no (read-only) | no |
-| `restore <id> --as <agent>` | `cli/commands/restore.ts` | yes (locked; canonical schema-1 snapshot; pre-snapshot) | required |
+| `state` / `state export` | `cli/commands/state.ts` | no (read-only) | no |
+| `state compact [--keep N]` | `cli/commands/state.ts` | yes (SQLite transaction; logged) | required |
+| `state migrate --as <agent> --yes` | `cli/commands/state.ts` | yes (explicit JSON → SQLite import; verified backup) | required |
+| `restore <id> --as <agent>` | `cli/commands/restore.ts` | yes (SQLite transaction; canonical schema-1 snapshot; pre-snapshot) | required |
 | `batch --file <json> --as <agent>` / `batch --stdin --as <agent>` | `cli/commands/batch.ts` | yes | required |
-| `link <origin> [--replace=true]` | `cli/commands/link.ts` | yes | required |
+| `link <origin> [--replace=true] [--name "<name>"]` | `cli/commands/link.ts` | yes | required |
+| `rename "<name>"` | `cli/commands/rename.ts` | yes (project metadata; local + linked server) | no |
 | `login [--server <origin>]` / `logout [--server <origin>]` | `cli/commands/login.ts`, `cli/commands/logout.ts` | yes | required |
-| `migrate [--project <dir>] [--all] [--dry-run]` | `cli/commands/migrate.ts` | yes unless dry-run | required for import |
-| `ui [--port N] [--open=true\|false]` (experimental) | `cli/commands/ui.mjs` (starts `ui/server/server.mjs`) | no (read-only) | no |
+| `ui [--port N] [--open=true\|false]` (experimental) | `cli/commands/ui.ts` (serves `ui/dist`) | no (read-only) | no |
 
 ## Hard rules for contributing
 
-1. **No new runtime dependencies for the CLI.** Stdlib only. The `ui/` directory is an exception by design: it is a self-contained subproject (own `package.json`, `node_modules`, `dist/`) for the local web UI (Express server + Solid/Tailwind frontend). `climier ui` imports `ui/server/server.mjs`, which resolves its deps from `ui/node_modules`; the CLI package itself gains no runtime deps. If you think you need a package in `bin/`/`src/`, you almost certainly don't.
+1. **No new runtime dependencies for the CLI.** Stdlib only. The `ui/` directory is an exception by design: it is a self-contained subproject (own `package.json`, `node_modules`, `dist/`) for the local web UI (Solid/Tailwind, built by Vite). Vite bundles its dependencies into the static `ui/dist` output, which the CLI serves through `src/server/packaged-ui.ts` and the `src/server/http/` modules; the CLI package itself gains no runtime deps. The `docs/` directory is a second self-contained exception: its own `package.json`, lockfile, dependencies, and build output belong to the public documentation site and must not add runtime dependencies to the root package. If you think you need a package in `bin/`/`src/`, you almost certainly don't.
 2. **TDD strict.** Write the failing test first, then make it pass. The test suite is the spec. Exception: the `ui/` subproject does not require TDD nor changes to `test/`; it does require verification proportional to the blast radius, explicit (named command, observed output, or manual check), and documented in the commit body, the PR description, or a `climier add-note`. The TDD rule still applies to everything outside `ui/`.
 3. **No silent failures.** Every error path either throws with a clear message or has a tested behavior. If you find yourself "handling" an error by logging and continuing, write a test that documents the behavior, or change the code to fail loud.
 4. **Schema validation on write.** `writeState` rejects states missing `nodes`/`edges`/`initiatives`/`log`. Don't relax this without a test that says why.
@@ -197,10 +222,59 @@ Cycles in the DAG must not crash. The derivation keeps cycle members blocked. Un
    implicit read/write conversion. Any future schema change needs an explicit
    migration and tests; never silently accept an unknown form or use
    `init --force` as a conversion shortcut.
-6. **Multi-agent safety.** Any new state mutation must enter through the kernel mutation frontier (or an explicitly documented setup/recovery path) and be serialized by `withLock`. Any new "log" must be committed with the state change it describes. If you split them, a concurrent op can interleave and the log will lie.
+6. **Multi-agent safety.** Any new state mutation must enter through the kernel mutation frontier (or an explicitly documented setup/recovery path) and commit in a SQLite transaction. Any new "log" must be committed with the state change it describes. If you split them, a concurrent op can interleave and the log will lie. `init`, `restore`, and `state compact` are full-state operations that still enter through `mutate()` (`src/kernel/state-operations.ts`). Only two paths replace the state directly, with their own preconditions, and they are not a template for new mutations: `state migrate` (`src/storage/sqlite/migrate.ts`) and the transfer port (`kernel/transfer.ts` → `storage/transfer.ts`, ADR-032).
 7. **Task lifecycle.** `climierflow` owns implementation, review, submission, and acceptance transitions. `resolve` is reserved for gates; `release`, `reopen`, and `cancel` remain administrative lifecycle operations.
 8. **No boolean flags before the command.** The CLI parser treats `--force init` as `--force=init`. New boolean flags must be used as `--flag=true` or after the command. Document any new boolean flag with this caveat.
 9. **English only in code, but the CLI output tolerates any UTF-8.** Titles, bodies, notes, and any free-text field can be in any language. Don't filter or escape based on locale.
+10. **Commits follow the contract.** Conventional Commits plus the DAG node id in the subject; `.githooks/commit-msg` rejects anything else. See the `## Commits` section below.
+
+## Commits
+
+Every commit in this repository follows Conventional Commits and names the DAG node
+it implements. `.githooks/commit-msg` (logic in `scripts/check-commit-msg.ts`) rejects
+a commit that breaks this.
+
+```
+<type>(<scope>)!?: <subject> [<node-id>]
+```
+
+- `<type>`: mandatory, lowercase, one of `feat fix docs style refactor perf test build ci chore revert`.
+- `<scope>`: optional and free-form, no parentheses inside; `feat(cli): ...`.
+- `!`: optional, marks a breaking change, and goes before the colon; `feat(state)!: ...`.
+- `<subject>`: mandatory, separated from the type by `: `.
+- `[<node-id>]`: mandatory, at the end of the **first line**, separated by a space. It must
+  resolve in this project's DAG (`climier show <id>`); `T-re-commit-msg-hook` and
+  `G-adr062-commit-contract` are valid, an invented id is not.
+- Only the first line is validated. Details go in the body after a blank line.
+
+Exempt from both the format and the node id: `Merge ...` (the runner's integrator
+commits), `Revert "..."`, `fixup!`/`squash!`/`amend!`, and release commits
+(`release: vX.Y.Z`, `chore(release): ...`).
+
+Escapes:
+
+- `git commit --no-verify` skips the hook entirely.
+- `CLIMIER_COMMIT_NO_TASK=1` keeps the format checks and skips only the DAG lookup, for
+  commits that legitimately have no node (tooling, offline).
+
+Installation is explicit, never on `prepare`: `bun run setup:hooks` sets
+`git config core.hooksPath .githooks`. Without that config the hook is inert, so
+`--no-verify` remains a real escape. The contract is enforced **locally only**: CI does
+not validate commit messages.
+
+Errors are `INVALID_FORMAT` (bad format, or a missing node id), `NODE_NOT_FOUND` (the id
+is not in the DAG) and `DAG_UNREACHABLE` (the id could not be checked: offline, missing
+credentials, timeout). Override the binary used for the lookup with `CLIMIER_BIN`.
+
+```
+feat(cli): add climier upgrade --check [T-re-upgrade-command]
+fix(install): abort on a mismatched sha256 without writing [T-re-installer]
+feat(state)!: stop reading the pre-migration state [G-adr062-commit-contract]
+```
+
+The runner (`climier-flow`) runs its Worker and validatorCommit agents inside a worktree
+of this repository and loads this file (`noContextFiles: false`), so those agents create
+their task commit with the same format.
 
 ## How to add a command or operation
 
@@ -224,8 +298,8 @@ Do not put domain rules or persistence in the CLI layer.
 4. **Preserve the mutation frontier.** Hosts call
    `executeOperation({ projectDir, actor, operation, input, source })`, which
    looks up the provider and delegates once to `kernel/mutate.ts`. The kernel
-   owns locking, policy timing, revisions, diffs, validation, and the atomic
-   state-plus-log write.
+   owns the SQLite transaction, policy timing, revisions, diffs, validation,
+   and the atomic state-plus-log write.
 5. **Run the proportional provider, registry, and integration tests**, then
    `npm test` when the shared operation or kernel contract is affected.
 
@@ -234,7 +308,7 @@ Do not put domain rules or persistence in the CLI layer.
 1. **Test first.** Add `test/<name>.test.ts` or the appropriate integration
    test. Cover the public happy path, validation/permission errors, missing
    state, and one edge case.
-2. **Implement `src/cli/commands/<name>.mjs`.** Export the async command
+2. **Implement `src/cli/commands/<name>.ts`.** Export the async command
    adapter and its `knownFlags`. Parse positional arguments and flags, resolve
    the actor with `src/cli/actor.ts`, normalize only CLI-specific input, and
    invoke the canonical Application Operation or read-model projection.
@@ -273,15 +347,18 @@ Do not put domain rules or persistence in the CLI layer.
 - **Positional args for things, flags for options.** `climier take T1 --as alice` not `--id T1 --agent alice`.
 - **CSV in flag values.** `--tags "ts,sql"` not `--tag ts --tag sql`. Trim and filter empty strings.
 - **Pure projections live in `read-model/` and pure domain semantics live in `providers/`.** No I/O or side effects. Test them with literal snapshots, no temp dirs.
-- **Imperative wrappers in `storage/state.ts` and `storage/lock.ts`.** These touch the filesystem. They are tested via `helpers.ts` (temp dirs).
+- **Imperative wrappers in `storage/state.ts` and `storage/sqlite/`.** These touch the filesystem or database. They are tested via `helpers.ts` (temp dirs).
 - **Adapters return data, not console.log.** `bin/climier.ts` is the only place that prints (except for errors).
 - **Comments declare constraints, not narration.** Remove line-by-line narration, provenance, task/ADR justification, commented-out code, decorative banners, and documentation mirrors. Keep only restrictions the code cannot express.
 
 ## Testing
 
+- Read [`TESTING.md`](TESTING.md) before adding or deleting tests. It defines the
+  layer map, the deduplication rule, and why documentation/config text is not a
+  test target; this section only lists the local commands and helpers.
 - `npm test` runs the whole suite; there is no separate UI suite to skip.
 - For changes limited to `/ui`, the subproject's own checks are enough: `(cd ui && npm run build)` and any manual check you document. The root suite still applies to everything outside `/ui`.
-- `ui/server/` consumes CLI state and read-only helpers. If a change crosses that boundary or changes a shared CLI contract, run the relevant targeted CLI tests too; use `npm test` when the blast radius warrants it. The UI is experimental and carries no root test suite.
+- `ui/` consumes CLI state through the HTTP API the CLI serves (`src/server/http/ui-api.ts`, `ui-events.ts`, and the `/v1/projects/:id/ui/*` routes). If a change moves that contract or a shared CLI read helper, run the relevant targeted CLI tests too; use `npm test` when the blast radius warrants it. The UI is experimental and carries no root test suite.
 - `npm run test:concurrent` runs the multi-agent race tests in isolation.
 - Each test uses a temp dir (see `helpers.ts`) so tests don't interfere.
 - `importFresh()` re-imports modules fresh between tests (defeats the module cache); use it when you need clean state.
@@ -320,7 +397,7 @@ When you fix a bug, write a test that reproduces it BEFORE the fix. The test goe
 - **`status --status DONE` (uppercase) works in `tasks` style filters.** Case-insensitive.
 - **`status --staleMs 0` marks all in_progress as stale.** `staleMs: 0` is valid and means "everything in_progress is stale".
 - **`status` is global by default for in_progress.** `tasks.in_progress` and `summary.in_progress` include every in_progress task in scope, regardless of caller. `--claimed-by <agent>` is the only way to narrow claims; `--as` is an identity tag for `context` and is intentionally not a filter for `status`. Stale-claim alerts follow the same rule.
-- **`init --force` is destructive reset behavior**, not migration. It must never be used to convert a pre-cut project; import with `migrate` after stopping every writer.
+- **`init --force` is destructive reset behavior.** It must never be used to convert or recover an existing project; preserve the files and use a verified canonical backup or contact the maintainer.
 - **`add-task --blocked-by NONEXISTENT` fails** with a clear error. State validation only runs when the state file exists (so empty projects can still bootstrap).
 - **The state file is owned by the script.** `writeState` validates the schema. Don't write to the file from outside the CLI — even tests should go through `updateState`/`writeState` (or write valid schemas).
 - **`status` returns an empty `tasks` / `gates` shape for an empty state, never throws.** New code that consumes `status` should preserve this.
@@ -344,6 +421,24 @@ npm run test:watch
 node bin/climier.ts --project /tmp/testproj init
 node bin/climier.ts --project /tmp/testproj status
 ```
+
+## Deploying a remote server
+
+`scripts/deploy-server.sh` is the repo-local path for a standalone server host: it
+builds the target binary and `ui/dist`, copies both over SSH, points
+`server.json.uiRoot` at the copied UI root, restarts the unit, and verifies the
+served index and hashed asset byte for byte. `scripts/deploy-server.sh --check`
+reports drift without changing anything. Configuration resolves from
+`CLIMIER_DEPLOY_ENV`, `<repo>/.deploy.env`, or
+`$XDG_CONFIG_HOME/climier/deploy.env`, and a sourced env file wins over exported
+variables: read `CLIMIER_DEPLOY_BINARY` and `CLIMIER_DEPLOY_UI_ROOT` before
+deploying over a running unit. `scripts/` is not part of the npm package.
+
+`climier upgrade` plus a service restart is the in-place path. The running
+process keeps the executable it started with, and an explicit `uiRoot` never
+follows the release, so the served UI stays whatever that directory holds
+(`climier server doctor` does not report that drift). Dropping the `uiRoot` key
+makes the server serve the UI embedded in the binary.
 
 ## Output contract
 
@@ -397,6 +492,12 @@ Each shell-tool invocation is independent: a `cd` from one invocation does not
 carry into the next. Every runner worktree command must prefix the path with
 `cd <worktree> &&` (or use absolute paths) and verify `pwd` plus the branch in
 that same invocation. Never run worktree tests from the main checkout.
+**A fresh worktree has no `node_modules`.** `git worktree add` materializes only
+tracked files, so run `bun install --frozen-lockfile` inside the worktree before
+any test; `test/types-drift.test.ts` needs the `ts-morph` devDependency and the
+suite fails without it. Do not delete `node_modules` when you finish a task in a
+shared worktree: the validator runs the suite in that same worktree, and a
+missing dependency turns a correct change into an environment FAIL.
 Tests must be bounded and targeted. Use the repository core test runner or an
 explicit file list with a timeout; do not use `--test-skip-pattern` as a way to
 exclude files.
@@ -440,6 +541,8 @@ This repository carries the portable agent workflow used by the Climier-based pr
   - `climier-flow` — task execution through the `climier_flow` tool; sourced from the climier-flow repository (`skills/climier-flow/`).
   - `initiative-execution` — opt-in initiative coordination; sourced from the climier-flow repository.
 - `.agents/skills/spec-pipeline/` — opt-in RFC → review → ADR → tasks pipeline; stays project-local because it writes `.decisions/` and `.adrs/`.
+- `.agents/skills/climier-release/` — release cut from `main`: version proposal, docs audit, `package.json`/`CHANGELOG` update, then `bun run release`. Only product changes under `src/`, `bin/` and `ui/` drive a release; docs, skills, `.pi/`, tests, `.github/`, `scripts/` and the root `package.json` do not.
+- **Releases are manual.** Do not create DAG tasks for releasing — cutting a version, tagging, publishing to npm, or launching a version. The maintainer cuts every release by hand with the `climier-release` skill. The DAG tracks the product or CI work that enables a release, never the release operation itself; never register a release task for the runner.
 - `.pi/agents/rfc-reviewer.md` — RFC/ADR review prompt used by the spec pipeline.
 - `.pi/APPEND_SYSTEM.md` — project routing and policy cues appended to Pi's built-in system prompt.
 - `CLIMIER-CHEATSHEET.md` — quick Climier and Pi Flow tool reference.

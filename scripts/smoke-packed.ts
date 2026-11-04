@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { smokeBinary } from "./smoke-binary.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -173,14 +174,32 @@ async function main() {
     if (installed.code !== 0) {throw new Error(`bun add tarball failed: ${installed.stderr}`);}
     const packageRoot = path.join(prefix, "node_modules", "climier");
     const climier = path.join(prefix, "node_modules", ".bin", "climier");
-    const serverBin = path.join(prefix, "node_modules", ".bin", "climier-server");
     await fs.access(packageRoot);
     await fs.access(climier);
-    await fs.access(serverBin);
 
     const version = await command(climier, ["--version"], { cwd: root });
-    if (version.code !== 0 || !/^\d+\.\d+\.\d+\n?$/.test(version.stdout)) {
+    const strictSemver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\n?$/;
+    if (version.code !== 0 || !strictSemver.test(version.stdout)) {
       throw new Error(`installed climier --version failed: ${version.code} ${version.stdout} ${version.stderr}`);
+    }
+    const versionJson = await command(climier, ["version", "--json"], { cwd: root });
+    const metadata = jsonOutput<Record<string, unknown>>(versionJson, "installed version --json");
+    if (versionJson.code !== 0 || metadata.version !== version.stdout.trim() || metadata.distribution !== "npm") {
+      throw new Error(`installed version --json returned invalid metadata: ${versionJson.code} ${JSON.stringify(metadata)} ${versionJson.stderr}`);
+    }
+
+    const sourceVersion = await command("bun", [path.join(repoRoot, "bin", "climier.ts"), "version", "--json"], { cwd: repoRoot });
+    const sourceMetadata = jsonOutput<Record<string, unknown>>(sourceVersion, "source-link version --json");
+    if (sourceVersion.code !== 0 || sourceMetadata.distribution !== "source-link") {
+      throw new Error(`checkout version --json returned invalid metadata: ${sourceVersion.code} ${JSON.stringify(sourceMetadata)} ${sourceVersion.stderr}`);
+    }
+
+    const oneOffRoot = path.join(root, "one-off");
+    await fs.cp(packageRoot, oneOffRoot, { recursive: true });
+    const oneOffVersion = await command("bun", [path.join(oneOffRoot, "bin", "climier.ts"), "version", "--json"], { cwd: root });
+    const oneOffMetadata = jsonOutput<Record<string, unknown>>(oneOffVersion, "one-off version --json");
+    if (oneOffVersion.code !== 0 || oneOffMetadata.distribution !== "one-off") {
+      throw new Error(`copied package version --json returned invalid metadata: ${oneOffVersion.code} ${JSON.stringify(oneOffMetadata)} ${oneOffVersion.stderr}`);
     }
 
     const localProject = path.join(root, "local-project");
@@ -210,7 +229,7 @@ async function main() {
       dataRoot,
       stateHome,
     }, null, 2)}\n`, { mode: 0o600 });
-    server = spawn(serverBin, [configFile], {
+    server = spawn(climier, ["server", "run", configFile], {
       cwd: root,
       env: { ...process.env, CLIMIER_HOME: launcherHome, CLIMIER_SERVER_PASSWORD: serverPassword },
       stdio: ["ignore", "pipe", "pipe"],
@@ -271,7 +290,11 @@ async function main() {
     if (!/<!doctype html>/i.test(uiHtml) || !/assets\//.test(uiHtml)) {
       throw new Error(`installed ui served an unexpected entry document: ${uiHtml.slice(0, 300)}`);
     }
-    console.log("packed smoke: version, local init/status, Remote v1 init, push/pull transfer, and packaged UI startup passed");
+    const binary = path.join(root, process.platform === "win32" ? "climier.exe" : "climier");
+    const binaryBuild = await command("bun", ["run", "build:binary", "--", "--outfile", binary]);
+    if (binaryBuild.code !== 0) {throw new Error(`standalone binary build failed: ${binaryBuild.stderr}`);}
+    await smokeBinary(binary);
+    console.log("packed smoke: version, local init/status, Remote v1 init, push/pull transfer, packaged UI, and standalone binary UI passed");
   } finally {
     await stopServer(uiChild);
     await stopServer(server);

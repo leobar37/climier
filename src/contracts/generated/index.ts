@@ -15,4 +15,4 @@ export const GENERATED_CATALOG = {
   operations: GENERATED_OPERATIONS,
 } as const;
 
-export const GENERATED_CATALOG_FINGERPRINT = "db23eece6f4494350fddbf4980a4afb819f623d50332490cf6730aa8a46d5e80" as const;
+export const GENERATED_CATALOG_FINGERPRINT = "1e8ac3f774cc38619ede1d07418e20afe7ff06c7c88efeaa521326be5eb4b0b6" as const;

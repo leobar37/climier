@@ -68,8 +68,8 @@ async function assertTrustedProjects(runtime, root, stateHome) {
   assert.match(alphaMeta.project_id, /^[a-f0-9]{64}$/u);
   assert.match(betaMeta.project_id, /^[a-f0-9]{64}$/u);
   assert.notEqual(alphaMeta.project_id, betaMeta.project_id);
-  assert.equal(stateFile(alpha.projectDir), path.join(stateHome, "projects", alphaMeta.project_id, "tasks.json"));
-  assert.equal(stateFile(beta.projectDir), path.join(stateHome, "projects", betaMeta.project_id, "tasks.json"));
+  assert.equal(stateFile(alpha.projectDir), path.join(stateHome, "projects", alphaMeta.project_id, "state.sqlite"));
+  assert.equal(stateFile(beta.projectDir), path.join(stateHome, "projects", betaMeta.project_id, "state.sqlite"));
   assert.notEqual(stateFile(alpha.projectDir), stateFile(beta.projectDir));
   assert.equal(path.dirname(alphaPath), path.join(root, "catalog"));
   assert.equal(path.dirname(betaPath), path.join(root, "catalog"));
@@ -117,7 +117,7 @@ test("private server config accepts every non-empty listen host without a networ
   }
 });
 
-test("server runtime resolves the packaged UI root and passes it to the server factory", async (t) => {
+test("server runtime leaves UI root configurable and passes the packaged UI source to the server factory", async (t) => {
   const root = await makeRoot(t);
   let received;
   const server = {} as RuntimeServer;
@@ -131,8 +131,9 @@ test("server runtime resolves the packaged UI root and passes it to the server f
   const packageUiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "ui", "dist");
 
   assert.equal(runtime.server, server);
-  assert.equal(runtime.config.uiRoot, packageUiRoot);
-  assert.equal(received.uiRoot, packageUiRoot);
+  assert.equal(runtime.config.uiRoot, undefined);
+  assert.equal(received.uiRoot, undefined);
+  assert.deepEqual(await received.uiSource, { kind: "fs", root: packageUiRoot });
 });
 
 test("server runtime pins state home and writes trusted hash-safe project metadata", async (t) => {
@@ -155,11 +156,11 @@ test("server runtime rejects a project directory with conflicting metadata", asy
   await assert.rejects(runtime.openProject(projectDir, { projectId: "alpha", create: true }), { code: "UNTRUSTED_PROJECT_METADATA" });
 });
 
-test("launcher starts the configured server and reports its listening health", async (t) => {
+test("server run starts the configured server and reports its listening health", async (t) => {
   const root = await makeRoot(t);
   const configPath = await writeConfig(root, config(root));
-  const launcher = new URL("../bin/climier-server.ts", import.meta.url);
-  const child = spawn(process.execPath, [launcher.pathname, configPath], {
+  const launcher = new URL("../bin/climier.ts", import.meta.url);
+  const child = spawn(process.execPath, [launcher.pathname, "server", "run", configPath], {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, CLIMIER_SERVER_PASSWORD: "password" },
   });
@@ -168,7 +169,7 @@ test("launcher starts the configured server and reports its listening health", a
   const line = await new Promise<string>((resolve, reject) => {
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`launcher did not report health: ${stderr}`)), 5_000);
+    const timer = setTimeout(() => reject(new Error(`server run did not report health: ${stderr}`)), 5_000);
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
       stdout += chunk;
       const newline = stdout.indexOf("\n");
@@ -184,7 +185,7 @@ test("launcher starts the configured server and reports its listening health", a
     });
     child.once("exit", (code) => {
       clearTimeout(timer);
-      reject(new Error(`launcher exited before health report (${code}): ${stderr}`));
+      reject(new Error(`server run exited before health report (${code}): ${stderr}`));
     });
   });
   const health = JSON.parse(line) as { ok: boolean; host: string; port: number };
@@ -192,7 +193,8 @@ test("launcher starts the configured server and reports its listening health", a
   assert.equal(health.host, "127.0.0.1");
   assert.ok(Number.isInteger(health.port) && health.port > 0);
   child.kill("SIGTERM");
-  await new Promise((resolve) => child.once("exit", resolve));
+  const exitCode = await new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+  assert.equal(exitCode, 0);
 });
 
 test("runtime serves the configured UI root through the remote server", async (t) => {

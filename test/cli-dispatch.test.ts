@@ -117,6 +117,7 @@ test("CLI: --help prints help and exits 0", async () => {
   try {
     const r = await runCli(["--project", dir, "--help"]);
     assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd(), dispatchModule.HELP_TEXT);
     assert.match(r.stdout, /climier/i);
     assert.match(r.stdout, /take/);
     assert.match(r.stdout, /context/);
@@ -279,7 +280,7 @@ test("CLI: add-note appends to the thread", async () => {
   }
 });
 
-test("CLI: update on an in_progress task is allowed (v2 contract: no claim lock)", async () => {
+test("CLI: update on an in_progress task is allowed (no claim lock)", async () => {
   const dir = await createTempProject();
   try {
     let r = await runCli(["--project", dir, "init"]);
@@ -315,7 +316,7 @@ test("CLI: resolve on a ready task is rejected without mutation", async () => {
     assert.equal(seed.code, 0, seed.stderr);
     const seedId = JSON.parse(seed.stdout).node.id;
 
-    r = await runCli(["--project", dir, "resolve", seedId, "--note", "resolved from ready", "--as", "alice"]);
+    r = await runCli(["--project", dir, "resolve", seedId, "--as", "alice"]);
     assert.equal(r.code, 1);
     const data = JSON.parse(r.stdout);
     assert.equal(data.ok, false);

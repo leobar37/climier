@@ -121,7 +121,8 @@ export const GENERATED_COMMAND_FLAGS = {
   ],
   "install": [],
   "link": [
-    "replace"
+    "replace",
+    "name"
   ],
   "log": [
     "limit",
@@ -134,10 +135,6 @@ export const GENERATED_COMMAND_FLAGS = {
   ],
   "logout": [
     "server"
-  ],
-  "migrate": [
-    "all",
-    "dry-run"
   ],
   "pull": [
     "as",
@@ -158,13 +155,13 @@ export const GENERATED_COMMAND_FLAGS = {
     "type",
     "as"
   ],
+  "rename": [],
   "reopen": [
     "as",
     "reason"
   ],
   "resolve": [
     "as",
-    "note",
     "choice",
     "rationale"
   ],
@@ -174,9 +171,34 @@ export const GENERATED_COMMAND_FLAGS = {
   "search": [
     "all"
   ],
+  "server": [
+    "config",
+    "env-file",
+    "probe-bind",
+    "strict",
+    "root",
+    "host",
+    "port",
+    "data-root",
+    "state-home",
+    "ui-root",
+    "service-user",
+    "service-name",
+    "unit",
+    "allow-missing-paths",
+    "dry-run",
+    "force",
+    "rotate-password",
+    "print-secret",
+    "yes"
+  ],
   "show": [],
   "snapshots": [],
-  "state": [],
+  "state": [
+    "as",
+    "yes",
+    "keep"
+  ],
   "status": [
     "initiative",
     "kind",
@@ -222,11 +244,18 @@ export const GENERATED_COMMAND_FLAGS = {
     "if-revision",
     "as"
   ],
+  "upgrade": [
+    "check",
+    "version"
+  ],
   "urls": [
     "initiative",
     "id",
     "port",
     "origin"
+  ],
+  "version": [
+    "json"
   ]
 } as const;
 

@@ -18,14 +18,15 @@ type Edge = { from: string; to: string; type: string };
 type State = { version: number; nodes?: Record<string, Record<string, string>>; edges?: Edge[] | null | string; log: unknown[] };
 type GraphModule = {
   edgesArray: (state: State) => Edge[];
-  incoming: (state: State, id: string, type?: string) => Edge[];
-  outgoing: (state: State, id: string, type?: string) => Edge[];
+  createGraphIndexes: (state: State) => unknown;
+  incoming: (state: State, id: string, type?: string, indexes?: unknown) => Edge[];
+  outgoing: (state: State, id: string, type?: string, indexes?: unknown) => Edge[];
   relations: (state: State, id: string, type?: string) => Edge[];
 };
 type EdgesModule = { blocksEdge: (from: string, to: string) => Edge };
 
 function makeState(nodes: Record<string, Record<string, string>> = {}, edges: Edge[] = []): State {
-  return { version: 2, nodes, edges, log: [] };
+  return { version: 1, nodes, edges, log: [] };
 }
 
 async function graphModule(): Promise<GraphModule> {
@@ -41,14 +42,14 @@ async function edgesModule(): Promise<EdgesModule> {
 test("edgesArray: returns the edges array verbatim when present", async () => {
   const { edgesArray } = await graphModule();
   const edges = [{ from: "A", to: "B", type: "BLOCKS" }];
-  assert.deepEqual(edgesArray({ version: 2, edges, log: [] }), edges);
+  assert.deepEqual(edgesArray({ version: 1, edges, log: [] }), edges);
 });
 
 test("edgesArray: returns [] when edges field is missing or wrong type", async () => {
   const { edgesArray } = await graphModule();
-  assert.deepEqual(edgesArray({ version: 2, log: [] }), []);
-  assert.deepEqual(edgesArray({ version: 2, edges: null, log: [] }), []);
-  assert.deepEqual(edgesArray({ version: 2, edges: "not-array", log: [] }), []);
+  assert.deepEqual(edgesArray({ version: 1, log: [] }), []);
+  assert.deepEqual(edgesArray({ version: 1, edges: null, log: [] }), []);
+  assert.deepEqual(edgesArray({ version: 1, edges: "not-array", log: [] }), []);
 });
 
 // --- incoming -----------------------------------------------------------
@@ -79,10 +80,27 @@ test("incoming: filters by type when provided", async () => {
   assert.equal(incoming(state, "B", "DERIVED_FROM").length, 0);
 });
 
+test("graph indexes preserve typed incoming and outgoing edge order", async () => {
+  const { createGraphIndexes, incoming, outgoing } = await graphModule();
+  const state = makeState({}, [
+    { from: "A", to: "Z", type: "BLOCKS" },
+    { from: "B", to: "Z", type: "BLOCKS" },
+    { from: "Z", to: "C", type: "SUPERSEDES" },
+    { from: "D", to: "Z", type: "SUPERSEDES" },
+    { from: "X", to: "Z", type: "INFORMS" },
+  ]);
+  const indexes = createGraphIndexes(state);
+
+  assert.deepEqual(incoming(state, "Z", "BLOCKS", indexes).map((edge) => edge.from), ["A", "B"]);
+  assert.deepEqual(incoming(state, "Z", "SUPERSEDES", indexes).map((edge) => edge.from), ["D"]);
+  assert.deepEqual(outgoing(state, "Z", "SUPERSEDES", indexes).map((edge) => edge.to), ["C"]);
+  assert.deepEqual(incoming(state, "Z", "INFORMS", indexes).map((edge) => edge.from), ["X"]);
+});
+
 test("incoming: empty / missing edges yields []", async () => {
   const { incoming } = await graphModule();
-  assert.deepEqual(incoming({ version: 2, log: [] }, "X"), []);
-  assert.deepEqual(incoming({ version: 2, edges: [], log: [] }, "X"), []);
+  assert.deepEqual(incoming({ version: 1, log: [] }, "X"), []);
+  assert.deepEqual(incoming({ version: 1, edges: [], log: [] }, "X"), []);
 });
 
 // --- outgoing -----------------------------------------------------------
@@ -115,8 +133,8 @@ test("outgoing: filters by type when provided", async () => {
 
 test("outgoing: empty / missing edges yields []", async () => {
   const { outgoing } = await graphModule();
-  assert.deepEqual(outgoing({ version: 2, log: [] }, "X"), []);
-  assert.deepEqual(outgoing({ version: 2, edges: [], log: [] }, "X"), []);
+  assert.deepEqual(outgoing({ version: 1, log: [] }, "X"), []);
+  assert.deepEqual(outgoing({ version: 1, edges: [], log: [] }, "X"), []);
 });
 
 // --- relations ----------------------------------------------------------

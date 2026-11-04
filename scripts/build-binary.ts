@@ -11,7 +11,6 @@ type BuildTarget = {
 };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const packageJson = JSON.parse(await fs.readFile(path.join(root, "package.json"), "utf8")) as { version: string };
 
 const targets: Readonly<Record<string, BuildTarget>> = Object.freeze({
   "linux-x64": { bunTarget: "bun-linux-x64", executableSuffix: "" },
@@ -23,7 +22,6 @@ const targets: Readonly<Record<string, BuildTarget>> = Object.freeze({
 
 const entrypoints = Object.freeze([
   { name: "climier", path: path.join(root, "bin", "climier.ts") },
-  { name: "climier-server", path: path.join(root, "bin", "climier-server.ts") },
 ]);
 
 function optionValue(args: string[], name: string): string | undefined {
@@ -64,7 +62,7 @@ function targetName(value: string): string {
 
 function outputPath(outputDir: string, binaryName: string, selectedTarget: string | undefined, explicitOutfile: string | undefined): string {
   if (explicitOutfile) {
-    return binaryName === "climier" ? explicitOutfile : `${explicitOutfile.replace(/(?:\.exe)?$/, "")}-server${selectedTarget && targets[selectedTarget].executableSuffix ? ".exe" : ""}`;
+    return explicitOutfile;
   }
   const suffix = selectedTarget ? `-${selectedTarget}` : "";
   let extension = "";
@@ -88,6 +86,14 @@ const outputDir = path.resolve(root, optionValue(originalArgs, "--output-dir") ?
 const requestedOutfile = optionValue(originalArgs, "--outfile");
 const explicitOutfile = requestedOutfile ? path.resolve(root, requestedOutfile) : undefined;
 const passthroughArgs = removeOption(removeOption(removeOption(originalArgs, "--target"), "--output-dir"), "--outfile");
+const uiIndex = path.join(root, "ui", "dist", "index.html");
+try {
+  if (!(await fs.stat(uiIndex)).isFile()) {
+    throw new Error();
+  }
+} catch {
+  throw new Error(`build-binary: UI build is missing at ${uiIndex}; run \`bun run build:ui\` before building the standalone binary`);
+}
 await fs.mkdir(outputDir, { recursive: true });
 
 for (const entrypoint of entrypoints) {
@@ -95,9 +101,11 @@ for (const entrypoint of entrypoints) {
   const args = [
     "build",
     "--compile",
+    "--asset",
+    "ui/dist",
     ...(selectedTarget ? ["--target", targets[selectedTarget].bunTarget] : []),
     "--define",
-    `CLIMIER_BUILD_VERSION=${JSON.stringify(packageJson.version)}`,
+    `CLIMIER_DISTRIBUTION=${JSON.stringify("binary")}`,
     "--outfile",
     output,
     ...passthroughArgs,

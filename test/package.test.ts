@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,21 +11,27 @@ type PackageJson = {
   version: string;
   engines: Record<string, string>;
   bin: Record<string, string>;
-  repository?: unknown;
-  homepage?: unknown;
-  bugs?: unknown;
+  files: string[];
+  dependencies?: unknown;
+  optionalDependencies?: unknown;
+  peerDependencies?: unknown;
 };
 function readPackage(): PackageJson {
   return JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as PackageJson;
 }
 
-test("package: bun test uses the bounded core runner", () => {
+test("package: published files include the built UI", () => {
   const pkg = readPackage();
-  assert.equal(pkg.scripts.test, "bun test/run-core-tests.ts");
-  assert.equal(pkg.version, "2.0.0");
-  assert.deepEqual(pkg.engines, { bun: ">=1.4" });
-  assert.equal(existsSync(path.join(repoRoot, "package-lock.json")), false);
-  assert.equal(existsSync(path.join(repoRoot, "bun.lock")), true);
+  assert.ok(pkg.files.includes("ui/dist"), "the published file allowlist must include ui/dist");
+});
+
+test("package: the CLI ships no runtime dependencies", () => {
+  const pkg = readPackage();
+  // The root package is stdlib-only by design; ui/ and docs/ carry their own
+  // manifests, so a runtime dependency here can only be an accident.
+  assert.equal(pkg.dependencies, undefined, "the CLI must stay stdlib-only");
+  assert.equal(pkg.optionalDependencies, undefined, "the CLI must stay stdlib-only");
+  assert.equal(pkg.peerDependencies, undefined, "the CLI must stay stdlib-only");
 });
 
 test("package: every published bin entry uses the Bun shebang", () => {
@@ -37,18 +42,6 @@ test("package: every published bin entry uses the Bun shebang", () => {
   }
   const smokeShebang = readFileSync(path.join(repoRoot, "scripts/smoke-packed.ts"), "utf8").split("\n", 1)[0];
   assert.equal(smokeShebang, "#!/usr/bin/env bun");
-});
-
-test("package: the UI test suite is gone with its script and loader", async () => {
-  const pkg = readPackage();
-  assert.equal(pkg.scripts["test:ui"], undefined, "no test:ui script survives the suite it ran");
-  assert.equal(pkg.repository, undefined);
-  assert.equal(pkg.homepage, undefined);
-  assert.equal(pkg.bugs, undefined);
-  const testDir = path.join(repoRoot, "test");
-  const uiTests = (await readdir(testDir)).filter((name) => name.startsWith("ui-") && name.endsWith(".test.mjs"));
-  assert.deepEqual(uiTests, [], "no root ui-* test file remains");
-  assert.equal(existsSync(path.join(testDir, "jsx-loader.mjs")), false, "the JSX loader existed only for those files");
 });
 
 test("package: bun pm pack only includes runtime files", () => {

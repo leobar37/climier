@@ -40,14 +40,53 @@ Remote v1 accepts HTTP and HTTPS origins. The operator owns the server listener 
 
 If you only need the quickstart, use `README.md`. If you need the actual contract, use this file.
 
+## Commit messages
+
+Repository commits use this subject format:
+
+```text
+<type>(<scope>)!?: <subject> [<node-id>]
+```
+
+The allowed types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`,
+`test`, `build`, `ci`, `chore`, and `revert`. `scope` and `!` are optional;
+`[<node-id>]` is mandatory for ordinary commits and must resolve with
+`climier show <node-id>`. Examples:
+
+```text
+feat(cli): add a task export command [T-example-export]
+fix(install): abort on a mismatched sha256 without writing [T-example-installer]
+```
+
+Enable the repository hook explicitly after checking out the repository:
+
+```bash
+bun run setup:hooks
+```
+
+That command sets `core.hooksPath` to `.githooks`. Hook installation is not part
+of `prepare`, so installing the package does not change a consumer's Git
+configuration.
+
+The hook exempts these subjects:
+
+- `Merge ...`
+- `Revert "..."`
+- `fixup! ...`, `squash! ...`, and `amend! ...`
+- release commits beginning with `release: v...` or `chore(release): ...`
+
+The explicit escapes are `git commit --no-verify`, which skips the local hook,
+and `CLIMIER_COMMIT_NO_TASK=1`, which skips only DAG node lookup while retaining
+format validation. The contract is enforced locally only: CI does not validate
+commit messages.
+
 ## State shape
 
-`init` creates the canonical schema-1 state with this shape. The reader accepts only this form. Existing projects must be imported with `climier migrate` during the release window; never use `init --force` as an import operation:
+The schema-1 state projection has this shape. SQLite is the canonical runtime store; JSON with this shape is accepted only by the explicit `state migrate` workflow and emitted by `state export` or snapshot workflows. If migration finds older or incomplete JSON, preserve the project files and restore a verified canonical backup or contact the maintainer; never use `init --force` to convert or recover data:
 
 ```js
 {
   version: 1,
-  fence_generation: 1,
   revision: 0,
   initiatives: {
     "auth": { desc: "Auth migration", created_at: "2026-01-01T00:00:00.000Z" }
@@ -67,7 +106,6 @@ If you only need the quickstart, use `README.md`. If you need the actual contrac
 The required top-level collections are:
 
 - `version: 1`
-- `fence_generation`
 - `revision`
 - `nodes`
 - `edges`
@@ -216,9 +254,13 @@ server requires a bearer.
 
 `climier ui` is launched from a project root (`--project`) and starts the
 loopback server; the launch project only identifies the process (and the token
-label). The catalog reads every local project by id, lock-safe and without a
-project root. A project whose state is unreadable stays in the catalog with
-neutral counters; opening it surfaces the real error.
+label). The catalog reads every local project by id using SQLite-backed read-only
+queries and without a project root. A project's display name comes from the `rename` sidecar
+(`$CLIMIER_HOME/projects/<id>/project.json`) or, when `climier ui` is launched
+from a workspace root such as `~/dev`, from an in-memory index of the
+`.climier.json` files found below it (two levels, shallowest wins). The index is
+read-only. A project whose state is unreadable stays in the catalog with neutral
+counters; opening it surfaces the real error.
 
 ## Agent identity
 
@@ -403,7 +445,7 @@ These commands record task ownership and review outcomes:
 - `reject <id> --reason "..." --as <agent>` returns submitted work to `open`.
 
 Use `release`, `reopen`, and `cancel` for explicit administration. Claims are
-serialized under the project lock.
+serialized by the SQLite mutation transaction.
 
 ### `take <id>`
 
@@ -493,14 +535,18 @@ Resolves an open gate as part of DAG curation; it is not a task lifecycle transi
 
 Required:
 
-- `--choice "..."`
-- `--rationale "..."`
 - `--as <agent>`
+
+`--choice "..."` and `--rationale "..."` are required when the gate's
+`resolution_mode` is `choice` (the default) and rejected for any other mode
+(`labor`, `approval`, `external`, ...). A non-choice gate closes without a
+recorded decision and persists `resolution: null`; a missing `resolution_mode`
+keeps the `choice` semantics.
 
 A second resolve of an already resolved gate fails. To correct an accepted
 decision, use `reopen` first and then resolve it again with explicit choice and
-rationale. The operation stores `resolution: { choice, rationale }` and computes
-newly ready dependents.
+rationale. A choice resolution stores `resolution: { choice, rationale }` and
+computes newly ready dependents.
 
 Output shape:
 
@@ -633,7 +679,7 @@ Main dashboard.
 Supported filters:
 
 - `--initiative X`
-- `--kind task|gate|knowledge`
+- `--kind resolvable|knowledge` (tasks and gates are both `resolvable`)
 - `--status X`
 - `--domain X`
 - `--claimed-by X`
@@ -807,7 +853,7 @@ Output shape:
 Reasons:
 
 - `force-init` — taken by `init --force` over a previous state file
-- `corrupt-recovery` — taken by `init` when the existing file was corrupt JSON
+- `corrupt-recovery` — taken by `init` when the existing state is corrupt (a legacy `tasks.json` or a damaged database)
 - `pre-restore` — taken by `restore` of the state that is about to be displaced
 
 No flags.
@@ -815,38 +861,39 @@ No flags.
 ### `restore <snapshot-id>`
 
 Replace the live state with a validated schema-1 snapshot. The operation runs
-through the recovery path under the project lock and takes a pre-restore
+through the recovery path in a SQLite transaction and takes a pre-restore
 snapshot before changing the live state. A policy plugin may restrict the
 actor; callers must use the actor permitted by the active policy.
 
 Behavior:
 
 - validates a complete snapshot pair and its metadata before changing anything;
-- validates the canonical schema-1 collections and ledger fields;
+- validates the canonical schema-1 collections and state metadata;
 - takes the pre-restore snapshot, writes the validated state atomically, and
   appends the restore event to the restored log;
 - returns `{ snapshot: <metadata> }` and leaves state untouched on invalid input.
 
 Use `init --force` only for an intentional reset of the project, never to
-convert an existing project. For a pre-cut project, use the ordered import in
-[`docs/remote-server.md`](remote-server.md).
-
-### `migrate [--all] [--dry-run]`
-
-The importer is a one-time release operation for projects written before the
-schema-1 cut. `--dry-run` reports each project's detected form without writing;
-`--all` scans every project under `CLIMIER_HOME`. For a real import, stop all
-writers, the UI, and the remote server first, then run the
-dry-run and `climier migrate --all`. The importer backs up each project before
-changing it.
-Verify every project with `climier --project <checkout> status` before restarting
-writers. See [`docs/remote-server.md`](remote-server.md) for rollback and stale
-lock recovery.
+convert an existing project. Import a complete legacy schema-1 JSON state with
+`climier state migrate --as <agent> --yes`.
 
 ### `state`
 
-Returns the deterministic current core projection. It is read-only and does not
-inspect historical snapshots.
+`state` returns the deterministic current core projection. `state export` returns
+the complete canonical schema-1 state, including the log and checkpoint records;
+export and `restore` preserve compacted history.
+
+`state compact [--keep N] --as <agent>` is a local, transactional log mutation.
+It retains the newest 1000 ordinary log entries by default; `--keep N` overrides
+that count (including `0`). Older entries are replaced by one
+`checkpoint.summary` per node, containing event count, first/last timestamps,
+action counts, and actor counts. Unattributed events are retained in an
+unattributed checkpoint summary. `history <id>` returns the node's summary before
+its retained entries. The compaction itself is appended as a `state.compact` log
+event in the same SQLite transaction; compaction does not change node revisions.
+
+`state migrate --as <agent> --yes` remains the explicit local import from the
+verified legacy JSON backup.
 
 ### `batch` and edge removal
 
@@ -856,27 +903,142 @@ DAG transfer commands; the linked server-side project remains authoritative for
 normal operations. The low-level `remove-edge <from> <to> --type ...` operation
 is idempotent and removes only one exact edge.
 
+### `rename "<name>"`
+
+`rename "<name>"` sets the project's display name: the label the local and
+hosted UIs show in the project switcher instead of the opaque `project_id`. The
+default is the checkout directory name, recorded automatically on first contact;
+`rename` overrides it in `.climier.json`, in the local state directory, and, on
+a linked checkout, in the server catalog through
+`POST /v1/projects/:id/rename`. Names collapse whitespace and are bounded to 120
+characters. Every authenticated remote request also carries the local name in
+`x-climier-project-name`, so a project provisioned before names existed adopts
+one on first contact without a separate command.
+
 ### Remote v1 authentication
 
-`link <origin> [--replace=true]` records the remote type and complete URL while
+`link <origin> [--replace=true] [--name "<name>"]` records the remote type and complete URL while
 preserving the checkout project ID. `login [--server <origin>]` reads a password
 from a TTY without echo and stores only the origin-indexed bearer in the local
 credential profile; `logout` removes that local entry. A checkout with a retired
 protocol marker fails with `REMOTE_CONFIG_OUTDATED` before auth or local state
 I/O; relink it to the configured URL to clean the metadata. `init` may provision
 an absent remote project, while reads and writes never create storage implicitly.
-The server requires `CLIMIER_SERVER_PASSWORD`, a service-lifetime lock, and
-a durable auth file; its bind address and transport are operator-managed.
+The server requires a private password, a service-lifetime lock, and a durable
+auth file; `server init` generates the password or adopts an existing,
+operator-chosen value, and only `--rotate-password` rotates it. Its bind address
+and transport are operator-managed.
 Successful HTTP non-loopback `login`, `link`, and remote `init` operations warn
 unless `--no-warnings` is supplied; see
 [`docs/remote-server.md`](remote-server.md) for transport, backup, rotation,
-transfers, and stale-lock recovery.
+transfers, and service-lock recovery.
+
+## Server commands
+
+The `server` namespace manages the host that serves a project DAG to remote
+clients. Its commands are local-host operations: they do not read or write
+project state, do not take `--as`, and stay available in a checkout that is
+linked to a remote backend.
+
+### `server init [--root P] [--host H] [--port N] [--data-root P] [--state-home P] [--ui-root P] [--service-user U] [--service-name N] [--unit systemd|none] [--allow-missing-paths] [--dry-run] [--force] [--rotate-password] [--print-secret] [--yes]`
+
+Generates the artifacts a host needs to run the server: a private configuration,
+an environment file holding the server secret, and a service unit. `--root` is
+required; the listen address defaults to loopback on port `43127`, the storage
+paths default to `<root>/data` and `<root>/state`, and the unit file defaults to
+`<root>/climier-server.service`.
+
+- the configuration `server.json` (`0600`) carries `listen`, `dataRoot`,
+  `stateHome`, and an optional `uiRoot`, and every path is absolute;
+- the environment file `server.env` (`0600`) carries the server credential and
+  an optional request body-size limit;
+- storage paths are created with mode `0700` when missing, and
+  `--allow-missing-paths` defers creating them for a mount or volume that
+  appears later;
+- `--unit systemd` (the default) also writes the unit file, while `--unit none`
+  writes configuration and environment only, for a container or a foreground
+  process supervisor.
+
+`init` never installs, enables, or starts the unit, and never runs `chown`,
+`chmod`, or `sudo`: with `--service-user <user>` it adds `User=`/`Group=` to the
+unit and reports the ownership commands the operator must apply.
+
+Re-running with the same options over matching artifacts changes nothing. A
+missing artifact is created and the others are preserved; an artifact that
+conflicts with the requested options fails with `SERVER_CONFIG_EXISTS` and writes
+nothing. `--force` recreates conflicting artifacts and keeps the existing
+password, and only `--rotate-password` mints a new secret, invalidating every
+session. `--print-secret` writes the secret to stdout and is unsafe outside
+controlled recovery. `--dry-run` reports the actions without writing.
+
+The generated unit supervises the process and nothing else: `ExecStart` runs the
+installed `climier` executable with `server run <configuration>`,
+`EnvironmentFile` names the generated environment file, and `Restart=on-failure`
+is the only resilience policy. Hardening, the service identity, and the listener
+ordering are the operator's policy and belong in a systemd drop-in, so the root
+may live anywhere the service identity can read and write.
+
+### `server doctor [--config P] [--env-file P] [--probe-bind] [--strict]`
+
+Runs the same pre-bind checks as `server init` without creating directories,
+taking the service lock, or binding the address: configuration shape and
+permissions, storage paths, the secret, the optional UI root, and the body-size
+limit. It returns structured checks with `status` and `fix`. Without `--config`
+it reads `server.json` from the project root and, without `--env-file`, the
+matching `server.env` that the unit delivers. `--probe-bind` briefly opens the
+configured address, and its findings are warnings unless `--strict` is passed.
+`doctor` cannot prove that a service manager delivered the environment file, and
+it does not detect drift in an installed unit.
+
+### `server setup`
+
+Interactive front end over `server init`: it asks for the same options and calls
+the same code path. Without a TTY it fails with `CLI_USAGE_ERROR` and lists the
+flags to pass instead.
+
+### `server run <configuration>`
+
+Binds the configured address, prints `{"ok":true,"host":"<host>","port":<port>}`
+on stdout, and then serves in the foreground; `SIGINT` and `SIGTERM` close the
+listener. The process holds a service-lifetime lock in `stateHome`, so a second
+process pointed at the same state fails with `SERVER_ALREADY_RUNNING`.
+
+Artifacts, service installation, the client handoff, backup, rotation, and
+recovery are documented in [`docs/remote-server.md`](remote-server.md).
+
+## Install and upgrade
+
+`climier` ships as an npm package (Bun runtime) and as self-contained binaries
+for `linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, and `windows-x64`.
+The documentation site's install guide covers both channels, the checksummed
+one-line installer, and manual downloads.
+
+### `upgrade [--check] [--version <X.Y.Z>]`
+
+Operator command: it does not mutate the DAG and does not need `--as`. It reads
+the published release manifest and follows the install channel:
+
+- `binary`: downloads the asset, verifies its SHA-256, and replaces the running
+  executable atomically (a `.old` swap on Windows); a running server keeps the
+  previous executable until its service restarts.
+- `npm`: delegates to the owning package manager; it never edits `node_modules`
+  by hand.
+- `source-link`: does not auto-update; it prints the git instructions.
+- `one-off`: fails with `UPGRADE_UNSUPPORTED_DISTRIBUTION`.
+
+`--check` reports the comparison without changing anything and never reports the
+install as current when the manifest is unreachable
+(`UPDATE_CHECK_UNREACHABLE`). `--version` pins an explicit upgrade or downgrade;
+a downgrade without it fails with `UPGRADE_DOWNGRADE_REQUIRES_VERSION`. If the
+manifest declares a newer `state_schema`, the result sets `migration_required`
+and advises reviewing the release notes before upgrading. An active runner
+execution blocks the upgrade with `UPGRADE_FLOW_ACTIVE`.
 
 ## Low-level semantics worth knowing
 
 - every created node starts at `revision: 1`
 - mutating lifecycle commands bump `revision`
-- state mutation and log append happen under the same lock
+- state mutation, project revision, and log append commit in the same SQLite transaction
 - `show`, `context`, `search`, `take`, `update`, and lifecycle commands require the canonical schema-1 state
 - `add-node` and `add-edge` are the raw escape hatches; prefer `add-task [id]`, `add-gate [id]`, and `add-knowledge [id]`
 
