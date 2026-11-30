@@ -1,0 +1,24 @@
+{
+  "title": "ADRs",
+  "pages": [
+    "004-state-resilience",
+    "005-plugin-host-v1",
+    "006-plugin-core-actions-v2",
+    "007-plugin-policy-contract",
+    "008-core-policy-seam",
+    "009-minimal-core-authority",
+    "010-ui-live-store",
+    "011-graph-kernel-providers",
+    "012-graph-kernel-registry-api",
+    "013-module-boundaries",
+    "014-application-architecture-refactor",
+    "015-task-submission-lifecycle",
+    "016-task-submission-operations",
+    "017-task-submission-workflow",
+    "018-plugin-foundation-core-simplification",
+    "019-plugin-foundation-dag-integrity",
+    "020-plugin-foundation-atomic-batch",
+    "021-plugin-foundation-public-api",
+    "022-claim-meta-and-freshness"
+  ]
+}

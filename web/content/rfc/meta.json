@@ -1,0 +1,14 @@
+{
+  "title": "RFCs",
+  "pages": [
+    "G-graph-kernel-providers-rfc",
+    "G-plugin-foundation-rfc",
+    "G-plugin-platform-rfc",
+    "G-plugin-policy-rfc",
+    "G-plugin-ui-rfc",
+    "G-plugin-v2-rfc",
+    "G-state-resilience-rfc",
+    "G-ui-graph-2-rfc",
+    "G-ui-live-store-rfc"
+  ]
+}

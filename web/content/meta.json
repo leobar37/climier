@@ -1,0 +1,16 @@
+{
+  "title": "climier docs",
+  "pages": [
+    "index",
+    "reference",
+    "plugins",
+    "climier-ui",
+    "ui-redesign-plan",
+    "plans",
+    "adr",
+    "rfc",
+    "changelog",
+    "ui-design"
+  ],
+  "root": true
+}

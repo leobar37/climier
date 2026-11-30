@@ -1,0 +1,11 @@
+{
+  "title": "Plans",
+  "pages": [
+    "G-graph-kernel-providers-execution",
+    "plugin-core-actions-v2-execution",
+    "plugin-host-v1-execution",
+    "plugin-policy-execution",
+    "plugin-policy-minimal-core-execution",
+    "ui-live-store-execution"
+  ]
+}
